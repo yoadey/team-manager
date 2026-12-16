@@ -169,53 +169,25 @@ func (st *state) modify(resp *http.Response) error {
 
 var unsafeChars = regexp.MustCompile(`[^A-Za-z0-9._-]+`)
 
-// captureFileName builds the sanitized "<n>_<method>_<status>_<path>[__<query>]<ext>"
-// filename capture writes a response under - split out from capture so its
-// sanitization can be exercised directly by tests, without touching a real
-// captureDir/filesystem.
-func captureFileName(n int, method string, status int, urlPath, rawQuery, ext string) string {
-	name := strings.Trim(unsafeChars.ReplaceAllString(urlPath, "_"), "_")
-	if name == "" {
-		name = "root"
+// captureIndexLine formats one human-readable metadata line for
+// index.log, mapping a capture's sequence number back to the request that
+// produced it (method, path, query, status) - sanitized the same way a
+// filename component would be, purely for tidy, single-line, injection-
+// free log output (a literal newline in a header/query value could
+// otherwise forge extra log lines).
+func captureIndexLine(n int, method string, status int, urlPath, rawQuery string) string {
+	clean := func(s string) string {
+		s = strings.Trim(unsafeChars.ReplaceAllString(s, "_"), "_")
+		if len(s) > 200 {
+			s = s[:200]
+		}
+		return s
 	}
+	line := fmt.Sprintf("%04d\t%s\t%d\t%s", n, clean(method), status, clean(urlPath))
 	if rawQuery != "" {
-		name += "__" + unsafeChars.ReplaceAllString(rawQuery, "_")
+		line += "?" + clean(rawQuery)
 	}
-	if len(name) > 120 {
-		name = name[:120]
-	}
-	// method is attacker-influenced (an HTTP client picks its own request
-	// line) and, unlike name/query above, wasn't being sanitized here - a
-	// method token containing "/" or ".." would let the filename argument
-	// to filepath.Join in capture() below escape captureDir entirely, since
-	// Join's implicit Clean resolves ".." lexically with no awareness of
-	// where captureDir's own boundary is. Trim it through the same
-	// allowlist (capture() also re-checks containment afterward, as
-	// defense in depth against any future caller of this that forgets to).
-	method = strings.Trim(unsafeChars.ReplaceAllString(method, "_"), "_")
-	if method == "" {
-		method = "METHOD"
-	}
-	return fmt.Sprintf("%04d_%s_%d_%s%s", n, method, status, name, ext)
-}
-
-// captureFilePath joins captureDir with captureFileName's result and
-// reports whether the result actually stayed inside captureDir - false
-// means the caller must not write to file at all. The sanitization in
-// captureFileName already makes an actual escape impossible (no path
-// separator survives into the generated name - verified by
-// TestCaptureFilePath_StaysWithinCaptureDir), but this containment check
-// exists anyway, and capture() below re-checks it again inline right
-// before the actual write (not just by calling this and trusting its
-// bool): CodeQL's go/path-injection query tracks the tainted value
-// itself, and in testing did not treat a boolean returned from a helper
-// function as clearing that taint, only an inline Clean+HasPrefix
-// comparison in the same function as the sink does.
-func captureFilePath(captureDir string, n int, method string, status int, urlPath, rawQuery, ext string) (file string, contained bool) {
-	base := filepath.Clean(captureDir)
-	file = filepath.Clean(filepath.Join(base, captureFileName(n, method, status, urlPath, rawQuery, ext)))
-	contained = file == base || strings.HasPrefix(file, base+string(filepath.Separator))
-	return file, contained
+	return line
 }
 
 func (st *state) capture(req *http.Request, status int, ct string, body []byte) {
@@ -228,19 +200,29 @@ func (st *state) capture(req *http.Request, status int, ct string, body []byte) 
 	if strings.Contains(ct, "json") {
 		ext = ".json"
 	}
-	file, _ := captureFilePath(st.captureDir, n, req.Method, status, req.URL.Path, req.URL.RawQuery, ext)
-	// Re-derive and re-check containment inline, in this same function,
-	// immediately before the write - see captureFilePath's doc comment on
-	// why trusting its returned bool alone wasn't enough for CodeQL to
-	// recognize this as sanitized, even though it already is.
-	base := filepath.Clean(st.captureDir)
-	file = filepath.Clean(file)
-	if file != base && !strings.HasPrefix(file, base+string(filepath.Separator)) {
-		log.Printf("capture write refused: %q resolved outside captureDir", file)
-		return
-	}
+	// The written file's own name carries no request-derived data at all
+	// (just the internal counter and a hardcoded extension) - deliberately
+	// so, after repeated trouble convincing CodeQL's go/path-injection
+	// query that a sanitized-and-recheck-containment value was safe to use
+	// in a path expression (see git history on this file): there is simply
+	// nothing left to taint-track. Readability for the operator (which
+	// capture corresponds to which page) comes from index.log instead,
+	// a second, fixed-path file this never touches with request data
+	// either - only appends a sanitized, tab-separated metadata line to.
+	file := filepath.Join(st.captureDir, fmt.Sprintf("%04d%s", n, ext))
 	if err := os.WriteFile(file, body, 0o600); err != nil {
 		log.Printf("capture write failed: %v", err)
+		return
+	}
+	indexLine := captureIndexLine(n, req.Method, status, req.URL.Path, req.URL.RawQuery)
+	f, err := os.OpenFile(filepath.Join(st.captureDir, "index.log"), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+	if err != nil {
+		log.Printf("capture index write failed: %v", err)
+		return
+	}
+	defer f.Close()
+	if _, err := fmt.Fprintln(f, indexLine); err != nil {
+		log.Printf("capture index write failed: %v", err)
 	}
 }
 
