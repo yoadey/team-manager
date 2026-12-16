@@ -28,7 +28,7 @@ apiVersion: v1
 kind: Pod
 metadata:
   name: spielerplus-import-debug
-  namespace: team-manager # <-- adjust
+  namespace: team-manager-test # <-- adjust
   labels:
     app: spielerplus-import-debug
 spec:
@@ -39,16 +39,16 @@ spec:
       # buildpack-deps:*-scm, which already includes git - if `git
       # --version` fails once you're in the shell, `apt-get update &&
       # apt-get install -y git` as a fallback.
-      image: golang:1.25-bookworm
+      image: golang:1.26.8-bookworm
       command: ["sleep", "infinity"]
       env:
         - name: DATABASE_URL
           valueFrom:
             secretKeyRef:
-              name: teamverwaltung-db-app # <-- adjust to your CNPG cluster's "-app" secret
+              name: team-manager-test-db-app # <-- adjust to your CNPG cluster's "-app" secret
               key: uri
         - name: TEAM_ID
-          value: "" # <-- adjust: target team's UUID
+          value: "3157b576-419e-4cd8-9efc-81bec676e9d1" # <-- adjust: target team's UUID (B-Team on team-manager-test)
         - name: ROLE_MAPPING_PATH
           value: /root/spielerplus-import/role-mapping.yaml
         - name: STATE_PATH
