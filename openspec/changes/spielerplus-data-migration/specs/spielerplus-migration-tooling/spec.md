@@ -223,11 +223,7 @@ Teamverwaltung rather than collapsing onto a single day.
 When object-store configuration is provided, the tool MUST upload each newly
 created member's SpielerPlus profile photo to the same object store
 Teamverwaltung's backend uses, under the same key convention, and point that
-user's `photo_object_key` at it. Photo import MUST be entirely optional: without
-object-store configuration, the tool MUST skip photo import for the whole run
-without failing it. A member's generic placeholder ("no photo set") MUST NOT be
-imported as if it were a real photo. Photo import MUST only apply to newly
-created users - an existing user's photo MUST NOT be modified.
+user's `photo_object_key` at it.
 
 #### Scenario: A newly created member has a photo
 - **WHEN** object-store configuration is present and a newly created member has
