@@ -90,6 +90,8 @@ spec:
         # (paste the Cookie header value, then Enter + Ctrl-D)
         - name: secrets
           mountPath: /secrets
+        - name: work
+          mountPath: /work
       resources:
         requests:
           cpu: 250m
@@ -97,8 +99,43 @@ spec:
         limits:
           cpu: "1"
           memory: 1Gi
+    # Optional login helper (see ../loginproxy and loginproxy.yaml): waits
+    # until the builder container has built /work/loginproxy, then serves it.
+    # It deliberately gets none of the DB/S3 credentials - it only shares
+    # /secrets, where it writes the captured cookie and page captures.
+    #   kubectl exec -n <ns> spielerplus-import-debug -c builder -- \
+    #     sh -c 'cd /root/spielerplus-import && go build -o /work/loginproxy ./loginproxy'
+    - name: loginproxy
+      image: golang:1.26.8-bookworm
+      command: ["sh", "-c", "while [ ! -x /work/loginproxy ]; do sleep 2; done; exec /work/loginproxy"]
+      ports:
+        - name: http
+          containerPort: 8080
+      securityContext:
+        allowPrivilegeEscalation: false
+        capabilities:
+          drop: ["ALL"]
+        seccompProfile:
+          type: RuntimeDefault
+      volumeMounts:
+        - name: secrets
+          mountPath: /secrets
+        - name: work
+          mountPath: /work
+          readOnly: true
+      resources:
+        requests:
+          cpu: 50m
+          memory: 64Mi
+        limits:
+          cpu: 500m
+          memory: 256Mi
   volumes:
+    # RAM-backed: the session cookie and the page captures (which contain
+    # members' personal data) never touch the node's disk.
     - name: secrets
       emptyDir:
         medium: Memory
-        sizeLimit: 1Mi
+        sizeLimit: 64Mi
+    - name: work
+      emptyDir: {}

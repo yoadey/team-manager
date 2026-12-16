@@ -111,7 +111,8 @@ full design and rationale.
    (or Application -> Cookies), and copy the full `Cookie:` header value (or
    concatenate the relevant `name=value` pairs) sent with a request to
    spielerplus.de. Your SpielerPlus password is never entered into this
-   tool.
+   tool. Alternatively, use the in-cluster login proxy (see "In-cluster run
+   with the login proxy" below), which captures the cookie for you.
 2. **Create the target team in Teamverwaltung first** (through the normal
    UI), along with any roles you want to map SpielerPlus roles onto (e.g. a
    "Trainer" role with `events:write`).
@@ -128,6 +129,55 @@ full design and rationale.
    | `SPIELERPLUS_REQUEST_DELAY`  | Optional; minimum gap between requests to SpielerPlus, as a Go duration (e.g. `1s`). Defaults to `500ms`. Set `0` to disable throttling entirely (not recommended - a full import issues one request per member's profile and per event's attendance, so this is what keeps the tool from hammering SpielerPlus in a tight loop). |
    | `SPIELERPLUS_EXPECTED_TEAM_NAME` | Optional; see "Which SpielerPlus team gets imported?" below. |
    | `S3_ENDPOINT`, `S3_BUCKET`, `S3_REGION`, `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY`, `S3_USE_PATH_STYLE` | Optional; see "Member photos" below. Same names/semantics as the backend's own object storage config (see the repo root `CLAUDE.md`) - point these at the same bucket the backend uses. |
+
+## In-cluster run with the login proxy
+
+The fastest way to (re-)run an import is fully inside the cluster, next to
+the database, with the optional login proxy (`loginproxy/`) taking care of
+the session cookie:
+
+1. Adjust the `<-- adjust` lines in `deploy/debug-pod.yaml` and
+   `deploy/loginproxy.yaml` (namespace, CNPG `-app` secret, `TEAM_ID`,
+   expected team name, S3 settings/secret, ingress host), then:
+
+   ```sh
+   kubectl apply -f deploy/debug-pod.yaml -f deploy/loginproxy.yaml
+   kubectl wait -n <ns> --for=condition=Ready pod/spielerplus-import-debug
+   tar cf - --no-same-owner -C .. spielerplus-import | \
+     kubectl exec -i -n <ns> spielerplus-import-debug -c builder -- tar xf - --no-same-owner -C /root
+   kubectl exec -n <ns> spielerplus-import-debug -c builder -- sh -c \
+     'cd /root/spielerplus-import && go build -o /work/spimport . && go build -o /work/loginproxy ./loginproxy'
+   ```
+
+   DB and S3 credentials reach the Pod only via `secretKeyRef`, and only
+   the `builder` container gets them - the `loginproxy` container has none.
+2. Open `https://<ingress host>/__import/` (LAN only), click "Bei
+   SpielerPlus einloggen", log in, switch to the right team, and click
+   through the pages listed there. The proxy writes your session cookie to
+   `/secrets/cookie` (RAM-backed tmpfs, mode 0600) as soon as a page loads
+   logged in, and saves every HTML/JSON response under `/secrets/capture/`
+   so selectors can be checked against SpielerPlus's current markup. It
+   never stores request bodies (your password), never logs headers or the
+   cookie value. Don't log out of SpielerPlus afterwards - that ends the
+   session the importer is about to use.
+3. Run the import, reading the cookie from the file so it never appears on
+   a command line:
+
+   ```sh
+   kubectl exec -it -n <ns> spielerplus-import-debug -c builder -- bash -c \
+     'cd /root/spielerplus-import && cp role-mapping.example.yaml role-mapping.yaml  # then edit
+      SPIELERPLUS_SESSION_COOKIE="$(cat /secrets/cookie)" /work/spimport --dry-run'
+   ```
+
+   Then the same without `--dry-run`.
+4. Clean up - this also wipes the cookie and the captures:
+
+   ```sh
+   kubectl delete -f deploy/loginproxy.yaml -f deploy/debug-pod.yaml
+   ```
+
+   Copy `STATE_PATH` out first (`kubectl cp`) if you want to re-run the
+   import idempotently later.
 
 ## Member photos
 
