@@ -156,7 +156,10 @@ the session cookie:
    through the pages listed there. The proxy writes your session cookie to
    `/secrets/cookie` (RAM-backed tmpfs, mode 0600) as soon as a page loads
    logged in, and saves every HTML/JSON response under `/secrets/capture/`
-   so selectors can be checked against SpielerPlus's current markup. It
+   so selectors can be checked against SpielerPlus's current markup -
+   each capture is named by a plain sequence number (`0001.html`,
+   `0002.json`, ...); `/secrets/capture/index.log` maps each number back
+   to the method/path/status it came from. It
    never stores request bodies (your password), never logs headers or the
    cookie value. Don't log out of SpielerPlus afterwards - that ends the
    session the importer is about to use.
