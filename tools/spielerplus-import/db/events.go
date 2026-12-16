@@ -3,6 +3,7 @@ package db
 import (
 	"context"
 	"fmt"
+	"log"
 
 	"github.com/google/uuid"
 
@@ -22,6 +23,19 @@ func eventType(t spielerplus.EventType) string {
 	default:
 		return "event"
 	}
+}
+
+// endTimeNotAfterStart reports whether ev's end time-of-day is not after its
+// start time-of-day. Teamverwaltung's start/end times are times of day that
+// apply to every day of a (multi-day) event, so events_end_after_start_time
+// requires end_time > start_time even when end_date is set - a SpielerPlus
+// multi-day event like "Fri 18:00 - Sun 14:00" can't be expressed that way,
+// so InsertEvent keeps its start time and date span but drops the end time.
+func endTimeNotAfterStart(ev spielerplus.Event) bool {
+	if ev.TimeUnknown || ev.Start.IsZero() || ev.End.IsZero() {
+		return false
+	}
+	return ev.End.Format("15:04:05") <= ev.Start.Format("15:04:05")
 }
 
 // InsertEvent creates a Teamverwaltung event for teamID from a scraped
@@ -46,6 +60,10 @@ func (s *Store) InsertEvent(ctx context.Context, teamID string, ev spielerplus.E
 		if !ev.End.IsZero() {
 			endTime = ev.End.Format("15:04:05")
 		}
+	}
+	if endTimeNotAfterStart(ev) {
+		log.Printf("db: event %q (%s): end time %s is not after start time %s on a per-day basis - importing without an end time", ev.Title, ev.ID, endTime, startTime)
+		endTime = nil
 	}
 	if !ev.MeetTime.IsZero() {
 		meetTime = ev.MeetTime.Format("15:04:05")
