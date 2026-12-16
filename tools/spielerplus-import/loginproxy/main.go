@@ -201,13 +201,16 @@ func captureFileName(n int, method string, status int, urlPath, rawQuery, ext st
 
 // captureFilePath joins captureDir with captureFileName's result and
 // reports whether the result actually stayed inside captureDir - false
-// means the caller must not write to file at all. Uses the canonical
-// Clean+HasPrefix containment check (the barrier CodeQL's go/path-injection
-// query documents and recognizes), not a filepath.Rel-based one - the
-// sanitization in captureFileName already makes an actual escape
-// impossible (no path separator survives into the generated name), but a
-// recognizable barrier right at the join is what actually clears the
-// static-analysis finding, not just the real vulnerability.
+// means the caller must not write to file at all. The sanitization in
+// captureFileName already makes an actual escape impossible (no path
+// separator survives into the generated name - verified by
+// TestCaptureFilePath_StaysWithinCaptureDir), but this containment check
+// exists anyway, and capture() below re-checks it again inline right
+// before the actual write (not just by calling this and trusting its
+// bool): CodeQL's go/path-injection query tracks the tainted value
+// itself, and in testing did not treat a boolean returned from a helper
+// function as clearing that taint, only an inline Clean+HasPrefix
+// comparison in the same function as the sink does.
 func captureFilePath(captureDir string, n int, method string, status int, urlPath, rawQuery, ext string) (file string, contained bool) {
 	base := filepath.Clean(captureDir)
 	file = filepath.Clean(filepath.Join(base, captureFileName(n, method, status, urlPath, rawQuery, ext)))
@@ -225,8 +228,14 @@ func (st *state) capture(req *http.Request, status int, ct string, body []byte) 
 	if strings.Contains(ct, "json") {
 		ext = ".json"
 	}
-	file, contained := captureFilePath(st.captureDir, n, req.Method, status, req.URL.Path, req.URL.RawQuery, ext)
-	if !contained {
+	file, _ := captureFilePath(st.captureDir, n, req.Method, status, req.URL.Path, req.URL.RawQuery, ext)
+	// Re-derive and re-check containment inline, in this same function,
+	// immediately before the write - see captureFilePath's doc comment on
+	// why trusting its returned bool alone wasn't enough for CodeQL to
+	// recognize this as sanitized, even though it already is.
+	base := filepath.Clean(st.captureDir)
+	file = filepath.Clean(file)
+	if file != base && !strings.HasPrefix(file, base+string(filepath.Separator)) {
 		log.Printf("capture write refused: %q resolved outside captureDir", file)
 		return
 	}

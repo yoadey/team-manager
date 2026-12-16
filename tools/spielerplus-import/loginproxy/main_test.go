@@ -2,6 +2,9 @@ package main
 
 import (
 	"fmt"
+	"net/http"
+	"net/url"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -58,6 +61,49 @@ func TestCaptureFilePath_StaysWithinCaptureDir(t *testing.T) {
 				t.Errorf("file = %q, want no \"..\" path segment in its directory portion", file)
 			}
 		})
+	}
+}
+
+// TestState_Capture_RefusesEscapeAndWritesInsideDir exercises capture()
+// itself (not just the extracted captureFilePath helper), the exact
+// production code path CodeQL analyzes: a malicious request must never
+// produce a file outside captureDir - captureFileName's sanitization
+// already neutralizes the attempt (no path separator survives into the
+// generated name), so the write still happens, just safely inside
+// captureDir under an odd-looking but harmless filename, rather than
+// being refused.
+func TestState_Capture_RefusesEscapeAndWritesInsideDir(t *testing.T) {
+	dir := t.TempDir()
+	st := &state{captureDir: dir}
+
+	// A deliberately malicious method with enough ".." to escape dir
+	// (were it not sanitized) regardless of how deeply t.TempDir() itself
+	// happens to be nested.
+	maliciousMethod := "GET" + strings.Repeat("/..", 30) + "/tmp/loginproxy-escape-test"
+	req := &http.Request{Method: maliciousMethod, URL: &url.URL{Path: "/team"}}
+	st.capture(req, 200, "text/html", []byte("malicious"))
+
+	if _, err := os.Stat("/tmp/loginproxy-escape-test_200_team.html"); err == nil {
+		os.Remove("/tmp/loginproxy-escape-test_200_team.html")
+		t.Fatal("capture() wrote outside captureDir for a malicious method")
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("ReadDir(%s) error = %v", dir, err)
+	}
+	if len(entries) != 1 {
+		t.Fatalf("capture() wrote %d file(s) for the malicious request, want exactly 1 (written safely inside captureDir): %v", len(entries), entries)
+	}
+
+	// Sanity: an ordinary request still gets captured normally too.
+	req2 := &http.Request{Method: http.MethodGet, URL: &url.URL{Path: "/team"}}
+	st.capture(req2, 200, "text/html", []byte("<html></html>"))
+	entries, err = os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("ReadDir(%s) error = %v", dir, err)
+	}
+	if len(entries) != 2 {
+		t.Fatalf("capture() wrote %d file(s) total after a second, normal request, want 2: %v", len(entries), entries)
 	}
 }
 
