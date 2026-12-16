@@ -152,7 +152,8 @@ func parseBirthdayFromDoc(doc *goquery.Selection) (time.Time, error) {
 		raw = strings.TrimSpace(block.Find(profileFieldValueSelector).First().Text())
 		return false
 	})
-	if raw == "" {
+	if raw == "" || strings.Trim(raw, "-– ") == "" {
+		// Not set - SpielerPlus renders an unset birthday as "-".
 		return time.Time{}, nil
 	}
 	t, err := time.Parse(birthdayLayout, raw)

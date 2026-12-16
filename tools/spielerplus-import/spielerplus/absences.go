@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -55,23 +57,17 @@ const (
 	absenceReasonSelector   = ".list-sublabel"
 )
 
-// absenceDateLayout pair: SpielerPlus shows a range like "02.08 - 09.08.26"
-// - the end date carries a 2-digit year, the start date doesn't (assumed to
-// share the end date's year, adjusted back one year if that would put start
-// after end - e.g. a Dec-to-Jan range).
-const (
-	absenceFromLayout = "02.01"
-	absenceToLayout   = "02.01.06"
-)
-
 // rawAbsence is a SpielerPlus absence entry before a recurring one (see
 // recurringTabID) is expanded into concrete occurrences.
 type rawAbsence struct {
-	id        string
-	memberID  string
-	from      time.Time
-	to        time.Time
-	reason    string
+	id       string
+	memberID string
+	from     time.Time
+	to       time.Time
+	reason   string
+	// dateText is the row's raw date text - for a weekly-recurring absence
+	// it carries the weekday ("Samstags (11.10.26 - 07.02.27)").
+	dateText  string
 	recurring bool
 }
 
@@ -140,31 +136,83 @@ func parseAbsenceRow(row *goquery.Selection, recurring bool) (rawAbsence, error)
 
 	reason := strings.TrimSpace(row.Find(absenceReasonSelector).First().Text())
 
-	return rawAbsence{id: id, memberID: memberID, from: from, to: to, reason: reason, recurring: recurring}, nil
+	return rawAbsence{id: id, memberID: memberID, from: from, to: to, reason: reason, dateText: dateText, recurring: recurring}, nil
 }
 
-// parseAbsenceDateRange parses SpielerPlus's "DD.MM - DD.MM.YY" range
-// format (see absenceFromLayout/absenceToLayout doc comment).
-func parseAbsenceDateRange(s string) (from, to time.Time, err error) {
-	parts := strings.SplitN(s, "-", 2)
-	if len(parts) != 2 {
-		return time.Time{}, time.Time{}, fmt.Errorf("expected \"DD.MM - DD.MM.YY\", got %q", s)
-	}
-	fromText, toText := strings.TrimSpace(parts[0]), strings.TrimSpace(parts[1])
+// absenceDateRe matches one "DD.MM" or "DD.MM.YY(YY)" date inside an
+// absence's date text.
+var absenceDateRe = regexp.MustCompile(`(\d{1,2})\.(\d{1,2})\.?(\d{2,4})?`)
 
-	to, err = time.Parse(absenceToLayout, toText)
-	if err != nil {
-		return time.Time{}, time.Time{}, fmt.Errorf("parse end date %q: %w", toText, err)
+// openEndedAbsenceSpan is how long an open-ended absence ("ab 01.03.27",
+// no end date) is imported for - Teamverwaltung requires an end date. It is
+// logged so it can be adjusted by hand.
+const openEndedAbsenceSpan = 1 // years
+
+// parseAbsenceDateRange parses the date text of an absence row. Formats
+// seen on live accounts:
+//
+//	"02.08 - 09.08.26"                 start without year (shares the end's year)
+//	"Samstags (11.10.26 - 07.02.27)"   weekly-recurring tab, both with year
+//	"ab 01.03.27"                      open-ended (see openEndedAbsenceSpan)
+func parseAbsenceDateRange(s string) (from, to time.Time, err error) {
+	matches := absenceDateRe.FindAllStringSubmatch(s, -1)
+	switch {
+	case len(matches) == 2:
+	case len(matches) == 1 && strings.HasPrefix(strings.ToLower(strings.TrimSpace(s)), "ab "):
+		from, err = absenceDate(matches[0], 0)
+		if err != nil {
+			return time.Time{}, time.Time{}, fmt.Errorf("parse start date in %q: %w", s, err)
+		}
+		if matches[0][3] == "" {
+			return time.Time{}, time.Time{}, fmt.Errorf("open-ended absence %q has no year", s)
+		}
+		to = from.AddDate(openEndedAbsenceSpan, 0, 0)
+		log.Printf("spielerplus: open-ended absence %q imported as %s - %s", s, from.Format("02.01.2006"), to.Format("02.01.2006"))
+		return from, to, nil
+	default:
+		return time.Time{}, time.Time{}, fmt.Errorf("expected \"DD.MM - DD.MM.YY\" (or \"ab DD.MM.YY\"), got %q", s)
 	}
-	fromNoYear, err := time.Parse(absenceFromLayout, fromText)
-	if err != nil {
-		return time.Time{}, time.Time{}, fmt.Errorf("parse start date %q: %w", fromText, err)
+
+	if matches[1][3] == "" {
+		return time.Time{}, time.Time{}, fmt.Errorf("end date in %q has no year", s)
 	}
-	from = time.Date(to.Year(), fromNoYear.Month(), fromNoYear.Day(), 0, 0, 0, 0, time.UTC)
+	to, err = absenceDate(matches[1], 0)
+	if err != nil {
+		return time.Time{}, time.Time{}, fmt.Errorf("parse end date in %q: %w", s, err)
+	}
+	from, err = absenceDate(matches[0], to.Year())
+	if err != nil {
+		return time.Time{}, time.Time{}, fmt.Errorf("parse start date in %q: %w", s, err)
+	}
+	if matches[0][3] == "" && from.After(to) {
+		from = from.AddDate(-1, 0, 0) // e.g. a Dec-to-Jan range
+	}
 	if from.After(to) {
-		from = from.AddDate(-1, 0, 0)
+		return time.Time{}, time.Time{}, fmt.Errorf("start after end in %q", s)
 	}
 	return from, to, nil
+}
+
+// absenceDate builds a date from an absenceDateRe match, using
+// defaultYear when the match carries no year.
+func absenceDate(m []string, defaultYear int) (time.Time, error) {
+	day, _ := strconv.Atoi(m[1])
+	month, _ := strconv.Atoi(m[2])
+	year := defaultYear
+	if m[3] != "" {
+		year, _ = strconv.Atoi(m[3])
+		if len(m[3]) == 2 {
+			year += 2000
+		}
+	}
+	if month < 1 || month > 12 || day < 1 || day > 31 {
+		return time.Time{}, fmt.Errorf("invalid date %q", m[0])
+	}
+	t := time.Date(year, time.Month(month), day, 0, 0, 0, 0, time.UTC)
+	if t.Day() != day {
+		return time.Time{}, fmt.Errorf("invalid date %q", m[0])
+	}
+	return t, nil
 }
 
 // germanWeekdays maps German weekday names/abbreviations (as might appear
@@ -210,7 +258,10 @@ func expandAbsences(raws []rawAbsence, until time.Time) []Absence {
 			continue
 		}
 
-		weekday, ok := detectWeekday(r.reason)
+		weekday, ok := detectWeekday(r.dateText)
+		if !ok {
+			weekday, ok = detectWeekday(r.reason)
+		}
 		if !ok {
 			log.Printf("spielerplus: recurring absence %s: no weekday detected in reason %q, importing as a single literal date range instead of expanding", r.id, r.reason)
 			out = append(out, Absence{ID: r.id, MemberID: r.memberID, From: r.from, To: r.to, Reason: r.reason})
@@ -256,8 +307,14 @@ func idFromQueryParam(href, param string) string {
 	return ""
 }
 
+// recurringExpansionHorizon bounds how far into the future a recurring
+// absence is expanded (its own end date normally ends it much earlier).
+const recurringExpansionHorizon = 2 // years
+
 // FetchAbsences fetches and parses the absences page, expanding any
-// recurring entries into concrete occurrences up to now.
+// recurring entries into concrete occurrences over their whole range
+// (planned future occurrences included, capped at
+// recurringExpansionHorizon from now).
 func (c *Client) FetchAbsences(now time.Time) ([]Absence, error) {
 	body, err := c.get(absencesPath)
 	if err != nil {
@@ -268,5 +325,5 @@ func (c *Client) FetchAbsences(now time.Time) ([]Absence, error) {
 	if err != nil {
 		return nil, err
 	}
-	return expandAbsences(raws, now), nil
+	return expandAbsences(raws, now.AddDate(recurringExpansionHorizon, 0, 0)), nil
 }

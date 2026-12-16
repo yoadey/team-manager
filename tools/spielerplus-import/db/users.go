@@ -108,3 +108,39 @@ func placeholderPasswordHash() (string, error) {
 	}
 	return string(hash), nil
 }
+
+// FillUserBirthday sets an existing user's birthday only if it is still
+// NULL - a value the user (or an admin) entered themselves is never
+// overwritten. Reports whether it was filled (in dry-run mode: whether it
+// would be).
+func (s *Store) FillUserBirthday(ctx context.Context, userID string, birthday time.Time) (bool, error) {
+	if birthday.IsZero() || userID == dryRunID {
+		return false, nil
+	}
+	if s.DryRun {
+		var empty bool
+		err := s.Pool.QueryRow(ctx, `SELECT birthday IS NULL FROM users WHERE id = $1`, userID).Scan(&empty)
+		if err != nil {
+			return false, fmt.Errorf("db: check birthday of user %s: %w", userID, err)
+		}
+		return empty, nil
+	}
+	tag, err := s.Pool.Exec(ctx, `UPDATE users SET birthday = $2 WHERE id = $1 AND birthday IS NULL`, userID, birthday)
+	if err != nil {
+		return false, fmt.Errorf("db: fill birthday of user %s: %w", userID, err)
+	}
+	return tag.RowsAffected() == 1, nil
+}
+
+// UserHasPhoto reports whether userID already has a photo set.
+func (s *Store) UserHasPhoto(ctx context.Context, userID string) (bool, error) {
+	if userID == dryRunID {
+		return false, nil
+	}
+	var has bool
+	err := s.Pool.QueryRow(ctx, `SELECT photo_object_key IS NOT NULL AND photo_object_key <> '' FROM users WHERE id = $1`, userID).Scan(&has)
+	if err != nil {
+		return false, fmt.Errorf("db: check photo of user %s: %w", userID, err)
+	}
+	return has, nil
+}

@@ -169,3 +169,10 @@ func TestParseMemberBirthday_UnparseableNotFatal(t *testing.T) {
 		t.Fatal("expected an error for an unparseable birthday value")
 	}
 }
+
+func TestParseMemberBirthday_DashMeansUnset(t *testing.T) {
+	birthday, err := ParseMemberBirthday(strings.NewReader(profileFieldHTML("Geburtstag", "-")))
+	if err != nil || !birthday.IsZero() {
+		t.Errorf("ParseMemberBirthday(\"-\") = %v, %v; want zero, nil", birthday, err)
+	}
+}

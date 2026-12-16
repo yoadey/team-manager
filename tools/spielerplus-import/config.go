@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/yoadey/team-manager/tools/spielerplus-import/spielerplus"
@@ -20,6 +21,13 @@ type Config struct {
 	// SpielerPlusSessionCookie is the raw "Cookie:" header value captured
 	// from a logged-in browser session against spielerplus.de.
 	SpielerPlusSessionCookie string
+	// SessionCookieFile, if set (SPIELERPLUS_SESSION_COOKIE_FILE), is where
+	// the session cookie is read from instead of SPIELERPLUS_SESSION_COOKIE
+	// - and where cookies SpielerPlus rotates during the run (it does on
+	// every teamfund API token refresh) are written back, so the next run
+	// (e.g. the real one after a dry run) starts from a still-valid session.
+	// This is what the loginproxy helper writes.
+	SessionCookieFile string
 	// RoleMappingPath points at a YAML file mapping SpielerPlus role names
 	// to existing Teamverwaltung role names in TeamID.
 	RoleMappingPath string
@@ -86,6 +94,17 @@ func loadConfig(dryRun bool) (*Config, error) {
 	if cfg.StatePath == "" {
 		cfg.StatePath = "spielerplus-import-state.json"
 	}
+	if path := os.Getenv("SPIELERPLUS_SESSION_COOKIE_FILE"); path != "" {
+		if cfg.SpielerPlusSessionCookie != "" {
+			return nil, fmt.Errorf("set only one of SPIELERPLUS_SESSION_COOKIE and SPIELERPLUS_SESSION_COOKIE_FILE")
+		}
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return nil, fmt.Errorf("read SPIELERPLUS_SESSION_COOKIE_FILE: %w", err)
+		}
+		cfg.SessionCookieFile = path
+		cfg.SpielerPlusSessionCookie = strings.TrimSpace(string(data))
+	}
 
 	cfg.RequestDelay = spielerplus.DefaultRequestDelay
 	if raw := os.Getenv("SPIELERPLUS_REQUEST_DELAY"); raw != "" {
@@ -107,7 +126,7 @@ func loadConfig(dryRun bool) (*Config, error) {
 		missing = append(missing, "TEAM_ID")
 	}
 	if cfg.SpielerPlusSessionCookie == "" {
-		missing = append(missing, "SPIELERPLUS_SESSION_COOKIE")
+		missing = append(missing, "SPIELERPLUS_SESSION_COOKIE (or SPIELERPLUS_SESSION_COOKIE_FILE)")
 	}
 	if cfg.RoleMappingPath == "" {
 		missing = append(missing, "ROLE_MAPPING_PATH")

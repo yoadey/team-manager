@@ -50,43 +50,41 @@ full design and rationale.
     capture, so a recurring entry is expanded by weekday only if one can be
     detected in its reason text (e.g. "montags") - otherwise it's imported
     as a single literal date range and logged, rather than guessed wrong.
-  - **Finances** (`spielerplus/finances.go`, `spielerplus/dues.go`,
-    `spielerplus/punishments.go`): the cashbox ledger (`GET /cashbox`,
-    paginated), membership dues matrix (`GET /cashbox/dues`), and penalty
-    catalog + assigned punishments (`GET /punishment-catalog/index`,
-    `GET /punishments/index`) all match confirmed real markup. Two things to
-    know before you rely on this:
-    - **Membership dues map directly onto `contributions`, one row per
-      SpielerPlus due column.** Each freely-named, club-defined column
-      (e.g. "Teamkasse1", "Fahrtgeld1") becomes its own `contributions` row
-      (`name` = the column label); there's no month to invent, since
-      `contributions` no longer has a "month" concept at all (removed
-      together with its old `UNIQUE(team_id, user_id, month)` constraint -
-      an earlier version of this importer worked around that constraint by
-      spreading a member's columns across made-up consecutive months, which
-      is no longer needed or done).
-    - **Assigned punishments are matched to members by name, not id.**
-      Unlike every other page this tool reads, SpielerPlus's punishment
-      pages (list and detail) show only a member's display name, with no
-      profile link/id anywhere. A punishment whose name doesn't
-      exact-match an imported member's name is skipped and logged (visible
-      in the run summary) rather than guessed - check the skip reasons for
-      near-miss names (nicknames, middle names) if a punishment seems
-      missing.
-    - **Whether a due or penalty was paid on SpielerPlus is not imported.**
-      Teamverwaltung derives a contribution's/penalty assignment's paid
-      status from income `transactions` linked to it, rather than storing a
-      paid/open flag directly. This importer books the cashbox ledger as
-      plain `transactions` but does not attempt to link any of them to the
-      dues/penalties it also imports (matching a specific ledger entry to
-      the fee it paid would mean guessing from title text, which felt too
-      risky for financial data) - so every imported due/penalty initially
-      shows as open/unpaid in Teamverwaltung, even ones that were marked
-      paid on SpielerPlus. The run summary reports how many fall into this
-      category (`... were paid on SpielerPlus but will show as open until
-      linked to a transaction`) so a treasurer knows how many to reconcile
-      by hand (via Teamverwaltung's own "link a payment" UI).
-    - Every imported transaction, contribution, and penalty assignment gets
+  - **Finances** (`spielerplus/teamfund.go`, `importrun/teamfund.go`):
+    SpielerPlus moved its whole Mannschaftskasse to a new app under
+    `/nu/teamfund` (the old `/cashbox`, `/cashbox/dues`,
+    `/punishment-catalog/index` and `/punishments/index` pages now only
+    redirect there). That app reads a JSON REST API
+    (`https://teamplus-main.service.spielerplus.de/api/v1/teams/{team}/teamfund/...`),
+    which this importer now uses directly - read-only, GET requests only -
+    instead of scraping HTML. It authenticates with a 10-minute bearer token
+    minted from the normal session via `GET /auth/refresh-token`, which
+    also rotates the session cookies (see `SPIELERPLUS_SESSION_COOKIE_FILE`
+    below). What gets imported:
+    - **Dues** ("Beiträge"): one `contributions` row per due and member
+      (name, amount, due date and archive flag from the due). Members
+      exempted from a due are not imported.
+    - **Penalty catalog**: fixed-amount entries become `penalties`; material
+      entries (e.g. "Kuchen") are skipped, Teamverwaltung only tracks money.
+    - **Punishments**: monetary ones become `penalty_assignments` (material
+      ones are skipped and logged).
+    - **Ledger**: every entry becomes a `transactions` row (deposit ->
+      income, withdrawal -> expense; a reversed entry and its reversal net
+      to zero and are both skipped). **Paid status is carried over**: a
+      payment SpielerPlus allocated to a due/punishment is linked to the
+      imported contribution/penalty assignment (`contribution_id` /
+      `penalty_assignment_id`), which is exactly how Teamverwaltung derives
+      paid status. A payment allocated to several dues at once is split
+      into one linked transaction per allocation. The summary reports
+      anything paid on SpielerPlus that could not be linked.
+    - The teamfund API uses its own member ids, unrelated to the roster's,
+      so finance records are matched to imported members **by name**
+      (exact, then case/whitespace-insensitive, then SpielerPlus's
+      "original name"). Unmatched ones are skipped and listed in the
+      summary. Entries of members who already left the team are still
+      imported as plain (unlinked) transactions with the member's name in
+      the title, since Teamverwaltung's transactions have no member column.
+    - Every imported transaction, contribution and penalty assignment gets
       a short "Importiert aus SpielerPlus (ID ...)" note/description, so you
       can trace an imported record back to its SpielerPlus id later.
   - **Member photos** (`spielerplus/members.go`, `storage/`): the `/team`
@@ -124,6 +122,7 @@ full design and rationale.
    | `DATABASE_URL`               | Same Postgres DSN as the Teamverwaltung backend                 |
    | `TEAM_ID`                    | UUID of the already-created target team                         |
    | `SPIELERPLUS_SESSION_COOKIE` | The cookie header value captured above                          |
+   | `SPIELERPLUS_SESSION_COOKIE_FILE` | Alternative to the above (recommended): a file holding the cookie header value, e.g. the one the login proxy writes. Cookies SpielerPlus rotates during the run are written back to it, so a later run (the real one after a dry run) still has a valid session. |
    | `ROLE_MAPPING_PATH`          | Path to your role-mapping YAML file                             |
    | `STATE_PATH`                 | Optional; defaults to `./spielerplus-import-state.json`         |
    | `SPIELERPLUS_REQUEST_DELAY`  | Optional; minimum gap between requests to SpielerPlus, as a Go duration (e.g. `1s`). Defaults to `500ms`. Set `0` to disable throttling entirely (not recommended - a full import issues one request per member's profile and per event's attendance, so this is what keeps the tool from hammering SpielerPlus in a tight loop). |
@@ -164,12 +163,12 @@ the session cookie:
    cookie value. Don't log out of SpielerPlus afterwards - that ends the
    session the importer is about to use.
 3. Run the import, reading the cookie from the file so it never appears on
-   a command line:
+   a command line or in an environment variable:
 
    ```sh
    kubectl exec -it -n <ns> spielerplus-import-debug -c builder -- bash -c \
      'cd /root/spielerplus-import && cp role-mapping.example.yaml role-mapping.yaml  # then edit
-      SPIELERPLUS_SESSION_COOKIE="$(cat /secrets/cookie)" /work/spimport --dry-run'
+      SPIELERPLUS_SESSION_COOKIE_FILE=/secrets/cookie /work/spimport --dry-run'
    ```
 
    Then the same without `--dry-run`.
@@ -184,14 +183,16 @@ the session cookie:
 
 ## Member photos
 
-Uploading photos is optional and only attempted for **newly created** users
-(an existing account's photo is left alone, same as birthday). Set
+Uploading photos is optional and only fills gaps: a newly created user, or
+an existing one who has no photo yet, gets their SpielerPlus photo - a photo
+someone already set in Teamverwaltung is never replaced (the same goes for
+birthdays, which are only filled in where still empty). Set
 `S3_ENDPOINT` and `S3_BUCKET` (plus credentials/region/path-style as your
 object store needs) to the same values the Teamverwaltung backend itself
 uses - leaving them unset skips photo import entirely (logged once at
 startup), it does not fail the run.
 
-When enabled, each new member's SpielerPlus photo (found directly on the
+When enabled, each such member's SpielerPlus photo (found directly on the
 `/team` roster page, not a separate fetch) is downloaded, validated
 (JPEG/PNG only, same 2 MB cap and pixel-count guard the backend's own photo
 upload enforces), and uploaded under the same object key the backend itself

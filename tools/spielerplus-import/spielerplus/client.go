@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"net/http/cookiejar"
 	"net/url"
 	"strings"
 	"sync"
@@ -43,7 +42,12 @@ const DefaultRequestDelay = 500 * time.Millisecond
 // participation form or otherwise mutates SpielerPlus data.
 type Client struct {
 	httpClient *http.Client
+	jar        *sessionJar
 	baseURL    string
+	// teamfundBase is the teamfund REST API's base URL (teamfundAPIBase;
+	// overridden in tests).
+	teamfundBase string
+	tf           teamfundAuth
 
 	// requestDelay is the minimum gap enforced between the start of one
 	// request and the next (see WithRequestDelay), so a long member/event
@@ -65,26 +69,29 @@ func WithRequestDelay(d time.Duration) ClientOption {
 	return func(c *Client) { c.requestDelay = d }
 }
 
+// WithCookieSink registers fn to be called with the session's full,
+// current Cookie header value whenever SpielerPlus rotates a session cookie
+// (it does on every teamfund token refresh - see teamfund.go). Used to keep
+// a cookie file in sync, so a later run doesn't start from an already
+// rotated-away refresh token.
+func WithCookieSink(fn func(cookieHeader string)) ClientOption {
+	return func(c *Client) { c.jar.onChange = fn }
+}
+
 // NewClient builds a Client authenticated with sessionCookie, the raw
 // "Cookie:" header value captured from a logged-in browser session (e.g.
 // via the browser's DevTools -> Application/Storage -> Cookies for
-// spielerplus.de, or the request headers of any XHR on the site).
+// spielerplus.de, or the request headers of any XHR on the site, or the
+// loginproxy helper).
 func NewClient(sessionCookie string, opts ...ClientOption) (*Client, error) {
-	jar, err := cookiejar.New(nil)
-	if err != nil {
-		return nil, fmt.Errorf("spielerplus: create cookie jar: %w", err)
-	}
-	base, err := url.Parse(BaseURL)
-	if err != nil {
-		return nil, fmt.Errorf("spielerplus: parse base url: %w", err)
-	}
 	cookies := parseCookieHeader(sessionCookie)
 	if len(cookies) == 0 {
 		return nil, fmt.Errorf("spielerplus: SPIELERPLUS_SESSION_COOKIE did not contain any name=value pairs - paste the full Cookie header value captured from a logged-in browser session")
 	}
-	jar.SetCookies(base, cookies)
+	jar := newSessionJar(cookies)
 
 	c := &Client{
+		jar: jar,
 		httpClient: &http.Client{
 			Jar:     jar,
 			Timeout: 30 * time.Second,
@@ -99,12 +106,122 @@ func NewClient(sessionCookie string, opts ...ClientOption) (*Client, error) {
 			},
 		},
 		baseURL:      BaseURL,
+		teamfundBase: teamfundAPIBase,
 		requestDelay: DefaultRequestDelay,
+	}
+	jar.sessionHost = func() string {
+		u, err := url.Parse(c.baseURL)
+		if err != nil {
+			return ""
+		}
+		return u.Hostname()
 	}
 	for _, opt := range opts {
 		opt(c)
 	}
 	return c, nil
+}
+
+// SessionCookieHeader returns the session's current Cookie header value
+// (including any cookies SpielerPlus rotated during this run).
+func (c *Client) SessionCookieHeader() string {
+	return c.jar.header()
+}
+
+// sessionJar is a deliberately simple cookie jar keyed by cookie name only,
+// scoped to the www.spielerplus.de session. The standard library jar keys
+// host-only cookies (how the captured Cookie header has to be seeded) and
+// Domain=.spielerplus.de cookies (how SpielerPlus sets rotated ones)
+// separately, so after a rotation it would send both the stale and the
+// fresh _identity_token/_identity_refresh_token - and SpielerPlus may pick
+// the stale one. Keying by name makes a rotation replace the old value.
+type sessionJar struct {
+	mu       sync.Mutex
+	values   map[string]string
+	order    []string
+	onChange func(string)
+	// sessionHost returns the host the session belongs to (the Client's
+	// current baseURL host) - cookies are neither accepted from nor sent to
+	// any other host, e.g. the teamfund API or the asset CDN.
+	sessionHost func() string
+}
+
+func newSessionJar(seed []*http.Cookie) *sessionJar {
+	j := &sessionJar{values: map[string]string{}}
+	for _, c := range seed {
+		j.setLocked(c.Name, c.Value)
+	}
+	return j
+}
+
+func (j *sessionJar) isSessionHost(u *url.URL) bool {
+	h := strings.ToLower(u.Hostname())
+	sh := strings.ToLower(j.sessionHost())
+	return h == sh || "www."+h == sh
+}
+
+func (j *sessionJar) setLocked(name, value string) {
+	if _, ok := j.values[name]; !ok {
+		j.order = append(j.order, name)
+	}
+	j.values[name] = value
+}
+
+func (j *sessionJar) SetCookies(u *url.URL, cookies []*http.Cookie) {
+	if !j.isSessionHost(u) || len(cookies) == 0 {
+		return
+	}
+	j.mu.Lock()
+	changed := false
+	for _, c := range cookies {
+		if c.MaxAge < 0 || (!c.Expires.IsZero() && c.Expires.Before(time.Now())) {
+			if _, ok := j.values[c.Name]; ok {
+				delete(j.values, c.Name)
+				changed = true
+			}
+			continue
+		}
+		if j.values[c.Name] != c.Value {
+			j.setLocked(c.Name, c.Value)
+			changed = true
+		}
+	}
+	header, onChange := j.headerLocked(), j.onChange
+	j.mu.Unlock()
+	if changed && onChange != nil {
+		onChange(header)
+	}
+}
+
+func (j *sessionJar) Cookies(u *url.URL) []*http.Cookie {
+	if !j.isSessionHost(u) {
+		return nil
+	}
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	var out []*http.Cookie
+	for _, name := range j.order {
+		if v, ok := j.values[name]; ok {
+			out = append(out, &http.Cookie{Name: name, Value: v})
+		}
+	}
+	return out
+}
+
+func (j *sessionJar) headerLocked() string {
+	var parts []string
+	for _, name := range j.order {
+		if v, ok := j.values[name]; ok {
+			parts = append(parts, name+"="+v)
+		}
+	}
+	return strings.Join(parts, "; ")
+}
+
+func (j *sessionJar) header() string {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	return j.headerLocked()
 }
 
 // throttle blocks until at least requestDelay has passed since the last

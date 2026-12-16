@@ -7,8 +7,6 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-
-	"github.com/yoadey/team-manager/tools/spielerplus-import/spielerplus"
 )
 
 // ErrFinanceRecordSkipped is returned (wrapped) for a finance record that
@@ -18,12 +16,16 @@ import (
 // and continue rather than abort the run.
 var ErrFinanceRecordSkipped = errors.New("finance record skipped")
 
-// InsertTransaction writes one Kasse (cashbox) ledger entry. Not idempotent
-// by itself - callers must consult the local state file (State.Transactions),
-// since transactions has no external-id column.
-func (s *Store) InsertTransaction(ctx context.Context, teamID string, tx spielerplus.Transaction) (id string, err error) {
-	if tx.AmountCents <= 0 {
-		return "", fmt.Errorf("%w: transaction %q amount must be positive, got %d cents", ErrFinanceRecordSkipped, tx.Title, tx.AmountCents)
+// InsertTransaction writes one cashbox ledger entry. typ is "income" or
+// "expense". contributionID/penaltyAssignmentID, when non-empty, link the
+// payment to the contribution/penalty assignment it settled - which is how
+// Teamverwaltung derives their paid status (migrations 00018/00020), so a
+// due or punishment paid on SpielerPlus shows as paid after the import.
+// Not idempotent by itself - callers must consult the local state file
+// (State.Transactions), since transactions has no external-id column.
+func (s *Store) InsertTransaction(ctx context.Context, teamID, typ, title string, amountCents int64, date time.Time, sourceID, contributionID, penaltyAssignmentID string) (id string, err error) {
+	if amountCents <= 0 {
+		return "", fmt.Errorf("%w: transaction %q amount must be positive, got %d cents", ErrFinanceRecordSkipped, title, amountCents)
 	}
 	if s.DryRun {
 		return dryRunID, nil
@@ -31,11 +33,11 @@ func (s *Store) InsertTransaction(ctx context.Context, teamID string, tx spieler
 
 	newID := uuid.NewString()
 	_, err = s.Pool.Exec(ctx, `
-		INSERT INTO transactions (id, team_id, type, title, amount, date, note, created_at, updated_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, now(), now())
-	`, newID, teamID, tx.Type, tx.Title, tx.AmountCents, tx.Date.Format("2006-01-02"), spielerPlusProvenanceNote(tx.ID))
+		INSERT INTO transactions (id, team_id, type, title, amount, date, note, contribution_id, penalty_assignment_id, created_at, updated_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, now(), now())
+	`, newID, teamID, typ, title, amountCents, date.Format("2006-01-02"), spielerPlusProvenanceNote(sourceID), nullIfEmpty(contributionID), nullIfEmpty(penaltyAssignmentID))
 	if err != nil {
-		return "", fmt.Errorf("db: insert transaction %q (%s): %w", tx.Title, tx.ID, err)
+		return "", fmt.Errorf("db: insert transaction %q (%s): %w", title, sourceID, err)
 	}
 	return newID, nil
 }
@@ -82,12 +84,10 @@ func (s *Store) InsertPenalty(ctx context.Context, teamID, label string, amountC
 // catalog entry it looked up, minus the requirement that a catalog entry
 // exist at all - this importer writes directly to Postgres, bypassing that
 // requirement, same as everywhere else it bypasses the app's services).
-// Whether the assignment was paid on SpielerPlus is not written anywhere:
-// since migration 00020_penalty_assignment_linked_payment,
-// penalty_assignments has no paid column at all - paid state is derived
-// from income transactions linked via transactions.penalty_assignment_id,
-// which this importer deliberately does not attempt to set (see
-// design.md's "paid state is not linked" decision). Not idempotent by
+// Its paid state is not stored here: since migration
+// 00020_penalty_assignment_linked_payment it is derived from income
+// transactions linked via transactions.penalty_assignment_id (see
+// InsertTransaction). Not idempotent by
 // itself - callers must consult the local state file
 // (State.PenaltyAssignments), since penalty_assignments has no
 // external-id column.
@@ -110,24 +110,15 @@ func (s *Store) InsertPenaltyAssignment(ctx context.Context, teamID, userID, pen
 	return newID, nil
 }
 
-// InsertContribution writes one member's SpielerPlus due column as a
-// Teamverwaltung contribution. Since migration
-// 00018_flexible_membership_fees, contributions no longer has a "month"
-// concept at all (name is free text, due_date is an optional real date, and
-// there is no UNIQUE(team_id, user_id, month) constraint to upsert
-// against) - so each SpielerPlus due column simply becomes its own row,
-// with no synthetic month juggling needed (see design.md; this replaced an
-// earlier, more awkward approach that spread columns across made-up
-// consecutive months to work around the old schema's one-row-per-month
-// limit). dueDate is nil: SpielerPlus's due columns carry no date of their
-// own to map it from. Whether the due was paid on SpielerPlus is not
-// written anywhere, for the same reason as InsertPenaltyAssignment - paid
-// state is now derived from a linked transaction, which this importer
-// doesn't attempt to set. Not idempotent by itself - callers must consult
-// the local state file (State.Dues), since contributions has no
-// external-id column (and, post-migration, no other natural unique key to
-// dedupe on either).
-func (s *Store) InsertContribution(ctx context.Context, teamID, userID, name, sourceID string, amountCents int64) (id string, err error) {
+// InsertContribution writes one member's share of a SpielerPlus due as a
+// Teamverwaltung contribution (name = the due's name, due_date = the due's
+// own date if it has one, archived mirroring the due's archive flag). Its
+// paid state is not stored here: Teamverwaltung derives it from income
+// transactions linked via transactions.contribution_id (see
+// InsertTransaction). Not idempotent by itself - callers must consult the
+// local state file (State.Dues), since contributions has no external-id
+// column.
+func (s *Store) InsertContribution(ctx context.Context, teamID, userID, name, sourceID string, amountCents int64, dueDate time.Time, archived bool) (id string, err error) {
 	if amountCents <= 0 {
 		return "", fmt.Errorf("%w: contribution %q (user %s) amount must be positive, got %d cents", ErrFinanceRecordSkipped, name, userID, amountCents)
 	}
@@ -135,11 +126,15 @@ func (s *Store) InsertContribution(ctx context.Context, teamID, userID, name, so
 		return dryRunID, nil
 	}
 
+	var dueDateArg any
+	if !dueDate.IsZero() {
+		dueDateArg = dueDate.Format("2006-01-02")
+	}
 	newID := uuid.NewString()
 	_, err = s.Pool.Exec(ctx, `
-		INSERT INTO contributions (id, team_id, user_id, name, amount, description, updated_at)
-		VALUES ($1, $2, $3, $4, $5, $6, now())
-	`, newID, teamID, userID, name, amountCents, spielerPlusProvenanceNote(sourceID))
+		INSERT INTO contributions (id, team_id, user_id, name, amount, due_date, description, archived, updated_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, now())
+	`, newID, teamID, userID, name, amountCents, dueDateArg, spielerPlusProvenanceNote(sourceID), archived)
 	if err != nil {
 		return "", fmt.Errorf("db: insert contribution %q (user %s): %w", name, userID, err)
 	}

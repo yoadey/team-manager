@@ -43,7 +43,15 @@ func run(dryRun bool) error {
 		return err
 	}
 
-	sp, err := spielerplus.NewClient(cfg.SpielerPlusSessionCookie, spielerplus.WithRequestDelay(cfg.RequestDelay))
+	clientOpts := []spielerplus.ClientOption{spielerplus.WithRequestDelay(cfg.RequestDelay)}
+	if cfg.SessionCookieFile != "" {
+		clientOpts = append(clientOpts, spielerplus.WithCookieSink(func(header string) {
+			if err := writeFileAtomic(cfg.SessionCookieFile, []byte(header)); err != nil {
+				log.Printf("warning: could not persist rotated session cookies: %v", err)
+			}
+		}))
+	}
+	sp, err := spielerplus.NewClient(cfg.SpielerPlusSessionCookie, clientOpts...)
 	if err != nil {
 		return err
 	}
@@ -100,6 +108,16 @@ func run(dryRun bool) error {
 	return nil
 }
 
+// writeFileAtomic replaces path with data (mode 0600) via a rename, so a
+// crash never leaves a truncated cookie file behind.
+func writeFileAtomic(path string, data []byte) error {
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
+}
+
 func printSummary(w *os.File, s *importrun.Summary, dryRun bool) {
 	if s == nil {
 		return
@@ -117,15 +135,19 @@ func printSummary(w *os.File, s *importrun.Summary, dryRun bool) {
 	}
 	fmt.Fprintf(w, "attendance: %d %s, %d skipped\n", s.AttendanceWritten, attendanceVerb, s.AttendanceSkipped)
 	fmt.Fprintf(w, "absences: %d %s, %d skipped\n", s.AbsencesCreated, verb, s.AbsencesSkipped)
-	fmt.Fprintf(w, "transactions: %d %s, %d skipped\n", s.TransactionsCreated, verb, s.TransactionsSkipped)
-	fmt.Fprintf(w, "dues: %d %s, %d skipped", s.DuesCreated, verb, s.DuesSkipped)
+	if s.BirthdaysFilled > 0 {
+		fmt.Fprintf(w, "birthdays: %d filled in on existing accounts\n", s.BirthdaysFilled)
+	}
+	fmt.Fprintf(w, "transactions: %d %s (%d linked to the due/penalty they paid), %d skipped\n", s.TransactionsCreated, verb, s.TransactionsLinked, s.TransactionsSkipped)
+	fmt.Fprintf(w, "dues: %d %s, %d skipped, %d exempted members not imported", s.DuesCreated, verb, s.DuesSkipped, s.DuesExempt)
 	if s.DuesPaidNotLinked > 0 {
-		fmt.Fprintf(w, " (%d were paid on SpielerPlus but will show as open until linked to a transaction)", s.DuesPaidNotLinked)
+		fmt.Fprintf(w, " (%d paid on SpielerPlus without a ledger entry - will show as open until a payment is linked)", s.DuesPaidNotLinked)
 	}
 	fmt.Fprintln(w)
+	fmt.Fprintf(w, "penalty catalog: %d %s\n", s.PenaltyCatalogCreated, verb)
 	fmt.Fprintf(w, "penalties: %d %s, %d skipped", s.PenaltiesCreated, verb, s.PenaltiesSkipped)
 	if s.PenaltiesPaidNotLinked > 0 {
-		fmt.Fprintf(w, " (%d were paid on SpielerPlus but will show as open until linked to a transaction)", s.PenaltiesPaidNotLinked)
+		fmt.Fprintf(w, " (%d paid on SpielerPlus without a ledger entry - will show as open until a payment is linked)", s.PenaltiesPaidNotLinked)
 	}
 	fmt.Fprintln(w)
 	uploadVerb := "uploaded"
