@@ -201,11 +201,17 @@ func captureFileName(n int, method string, status int, urlPath, rawQuery, ext st
 
 // captureFilePath joins captureDir with captureFileName's result and
 // reports whether the result actually stayed inside captureDir - false
-// means the caller must not write to file at all.
+// means the caller must not write to file at all. Uses the canonical
+// Clean+HasPrefix containment check (the barrier CodeQL's go/path-injection
+// query documents and recognizes), not a filepath.Rel-based one - the
+// sanitization in captureFileName already makes an actual escape
+// impossible (no path separator survives into the generated name), but a
+// recognizable barrier right at the join is what actually clears the
+// static-analysis finding, not just the real vulnerability.
 func captureFilePath(captureDir string, n int, method string, status int, urlPath, rawQuery, ext string) (file string, contained bool) {
-	file = filepath.Join(captureDir, captureFileName(n, method, status, urlPath, rawQuery, ext))
-	rel, err := filepath.Rel(captureDir, file)
-	contained = err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+	base := filepath.Clean(captureDir)
+	file = filepath.Clean(filepath.Join(base, captureFileName(n, method, status, urlPath, rawQuery, ext)))
+	contained = file == base || strings.HasPrefix(file, base+string(filepath.Separator))
 	return file, contained
 }
 
