@@ -169,6 +169,46 @@ func (st *state) modify(resp *http.Response) error {
 
 var unsafeChars = regexp.MustCompile(`[^A-Za-z0-9._-]+`)
 
+// captureFileName builds the sanitized "<n>_<method>_<status>_<path>[__<query>]<ext>"
+// filename capture writes a response under - split out from capture so its
+// sanitization can be exercised directly by tests, without touching a real
+// captureDir/filesystem.
+func captureFileName(n int, method string, status int, urlPath, rawQuery, ext string) string {
+	name := strings.Trim(unsafeChars.ReplaceAllString(urlPath, "_"), "_")
+	if name == "" {
+		name = "root"
+	}
+	if rawQuery != "" {
+		name += "__" + unsafeChars.ReplaceAllString(rawQuery, "_")
+	}
+	if len(name) > 120 {
+		name = name[:120]
+	}
+	// method is attacker-influenced (an HTTP client picks its own request
+	// line) and, unlike name/query above, wasn't being sanitized here - a
+	// method token containing "/" or ".." would let the filename argument
+	// to filepath.Join in capture() below escape captureDir entirely, since
+	// Join's implicit Clean resolves ".." lexically with no awareness of
+	// where captureDir's own boundary is. Trim it through the same
+	// allowlist (capture() also re-checks containment afterward, as
+	// defense in depth against any future caller of this that forgets to).
+	method = strings.Trim(unsafeChars.ReplaceAllString(method, "_"), "_")
+	if method == "" {
+		method = "METHOD"
+	}
+	return fmt.Sprintf("%04d_%s_%d_%s%s", n, method, status, name, ext)
+}
+
+// captureFilePath joins captureDir with captureFileName's result and
+// reports whether the result actually stayed inside captureDir - false
+// means the caller must not write to file at all.
+func captureFilePath(captureDir string, n int, method string, status int, urlPath, rawQuery, ext string) (file string, contained bool) {
+	file = filepath.Join(captureDir, captureFileName(n, method, status, urlPath, rawQuery, ext))
+	rel, err := filepath.Rel(captureDir, file)
+	contained = err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+	return file, contained
+}
+
 func (st *state) capture(req *http.Request, status int, ct string, body []byte) {
 	st.mu.Lock()
 	st.captured++
@@ -179,17 +219,11 @@ func (st *state) capture(req *http.Request, status int, ct string, body []byte) 
 	if strings.Contains(ct, "json") {
 		ext = ".json"
 	}
-	name := strings.Trim(unsafeChars.ReplaceAllString(req.URL.Path, "_"), "_")
-	if name == "" {
-		name = "root"
+	file, contained := captureFilePath(st.captureDir, n, req.Method, status, req.URL.Path, req.URL.RawQuery, ext)
+	if !contained {
+		log.Printf("capture write refused: %q resolved outside captureDir", file)
+		return
 	}
-	if q := req.URL.RawQuery; q != "" {
-		name += "__" + unsafeChars.ReplaceAllString(q, "_")
-	}
-	if len(name) > 120 {
-		name = name[:120]
-	}
-	file := filepath.Join(st.captureDir, fmt.Sprintf("%04d_%s_%d_%s%s", n, req.Method, status, name, ext))
 	if err := os.WriteFile(file, body, 0o600); err != nil {
 		log.Printf("capture write failed: %v", err)
 	}
