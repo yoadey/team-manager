@@ -53,6 +53,43 @@ spec:
           value: /root/spielerplus-import/role-mapping.yaml
         - name: STATE_PATH
           value: /root/spielerplus-import-state.json
+        - name: SPIELERPLUS_EXPECTED_TEAM_NAME
+          value: "TSC B-Team 25/26" # <-- adjust: team name as shown in SpielerPlus
+        # Member photo upload: same object store as the backend. Credentials
+        # come from the backend's own Secret by reference only, so they never
+        # appear in this file or in `kubectl get pod -o yaml`.
+        - name: S3_ENDPOINT
+          value: http://garage.storage.svc.cluster.local:3900
+        - name: S3_REGION
+          value: garage
+        - name: S3_BUCKET
+          value: team-manager-test-images
+        - name: S3_USE_PATH_STYLE
+          value: "true"
+        - name: S3_ACCESS_KEY_ID
+          valueFrom:
+            secretKeyRef:
+              name: team-manager-test-s3
+              key: access-key-id
+        - name: S3_SECRET_ACCESS_KEY
+          valueFrom:
+            secretKeyRef:
+              name: team-manager-test-s3
+              key: secret-access-key
+      securityContext:
+        allowPrivilegeEscalation: false
+        capabilities:
+          drop: ["ALL"]
+        seccompProfile:
+          type: RuntimeDefault
+      volumeMounts:
+        # RAM-backed scratch space for the SpielerPlus session cookie, so it
+        # never touches the node's disk and vanishes with the Pod. Write it
+        # interactively, e.g.:
+        #   kubectl exec -it -n <ns> spielerplus-import-debug -- sh -c 'umask 077; cat > /secrets/cookie'
+        # (paste the Cookie header value, then Enter + Ctrl-D)
+        - name: secrets
+          mountPath: /secrets
       resources:
         requests:
           cpu: 250m
@@ -60,3 +97,8 @@ spec:
         limits:
           cpu: "1"
           memory: 1Gi
+  volumes:
+    - name: secrets
+      emptyDir:
+        medium: Memory
+        sizeLimit: 1Mi
