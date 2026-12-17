@@ -1,0 +1,38 @@
+# Service + LAN-only Ingress for the optional login helper container in
+# debug-pod.yaml. Uses the internal "traefik" ingress class (LAN load
+# balancer only, not traefik-external) and its default *.local wildcard
+# certificate. Delete both together with the Pod once the import is done.
+apiVersion: v1
+kind: Service
+metadata:
+  name: spielerplus-import-loginproxy
+  namespace: team-manager-test # <-- adjust
+spec:
+  selector:
+    app: spielerplus-import-debug
+  ports:
+    - name: http
+      port: 80
+      targetPort: http
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: spielerplus-import-loginproxy
+  namespace: team-manager-test # <-- adjust
+spec:
+  ingressClassName: traefik
+  rules:
+    - host: team-import.local.yoadey.de # <-- adjust
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: spielerplus-import-loginproxy
+                port:
+                  name: http
+  tls:
+    - hosts:
+        - team-import.local.yoadey.de # <-- adjust

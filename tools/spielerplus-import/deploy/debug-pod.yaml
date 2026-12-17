@@ -1,0 +1,141 @@
+# Ad-hoc debug/build Pod for running tools/spielerplus-import manually
+# inside the cluster, next to Teamverwaltung and its CNPG-managed Postgres.
+#
+# This is a plain Pod, not a Deployment: it's meant for one interactive
+# `kubectl exec` session where you git clone + `go build` + run the tool
+# yourself, not a long-lived service. A Deployment's self-healing would just
+# lose your build/checkout on every restart. If the Pod dies, re-apply this
+# manifest and start over.
+#
+# Before applying:
+#   1. Set `namespace:` below to wherever Teamverwaltung + its CNPG cluster
+#      run (the Pod must be in the same namespace to reach the CNPG Service
+#      by its short DNS name).
+#   2. Set `secretKeyRef.name` to your CNPG cluster's app secret - CNPG
+#      auto-creates one named "<cluster-name>-app" with an "uri" key already
+#      in the right postgres://user:pass@host:port/db format for
+#      DATABASE_URL. Check with:
+#        kubectl get secrets -n <namespace> | grep -- -app
+#   3. Set TEAM_ID to the Teamverwaltung team's UUID (Settings page, or the
+#      DB: SELECT id FROM teams WHERE name = '...').
+#
+# Deliberately NOT in this file: SPIELERPLUS_SESSION_COOKIE. That's a live
+# session credential for someone's SpielerPlus account - putting it in the
+# Pod spec would leak it into `kubectl get pod -o yaml`, events, and
+# anyone with pod-read RBAC. Export it interactively once you're inside the
+# shell instead (see the exec instructions below).
+apiVersion: v1
+kind: Pod
+metadata:
+  name: spielerplus-import-debug
+  namespace: team-manager-test # <-- adjust
+  labels:
+    app: spielerplus-import-debug
+spec:
+  restartPolicy: Never
+  containers:
+    - name: builder
+      # The default (non -alpine, non -slim) golang image is based on
+      # buildpack-deps:*-scm, which already includes git - if `git
+      # --version` fails once you're in the shell, `apt-get update &&
+      # apt-get install -y git` as a fallback.
+      image: golang:1.26.8-bookworm
+      command: ["sleep", "infinity"]
+      env:
+        - name: DATABASE_URL
+          valueFrom:
+            secretKeyRef:
+              name: team-manager-test-db-app # <-- adjust to your CNPG cluster's "-app" secret
+              key: uri
+        - name: TEAM_ID
+          value: "3157b576-419e-4cd8-9efc-81bec676e9d1" # <-- adjust: target team's UUID (B-Team on team-manager-test)
+        - name: ROLE_MAPPING_PATH
+          value: /root/spielerplus-import/role-mapping.yaml
+        - name: STATE_PATH
+          value: /root/spielerplus-import-state.json
+        - name: SPIELERPLUS_EXPECTED_TEAM_NAME
+          value: "TSC B-Team 25/26" # <-- adjust: team name as shown in SpielerPlus
+        # Member photo upload: same object store as the backend. Credentials
+        # come from the backend's own Secret by reference only, so they never
+        # appear in this file or in `kubectl get pod -o yaml`.
+        - name: S3_ENDPOINT
+          value: http://garage.storage.svc.cluster.local:3900
+        - name: S3_REGION
+          value: garage
+        - name: S3_BUCKET
+          value: team-manager-test-images
+        - name: S3_USE_PATH_STYLE
+          value: "true"
+        - name: S3_ACCESS_KEY_ID
+          valueFrom:
+            secretKeyRef:
+              name: team-manager-test-s3
+              key: access-key-id
+        - name: S3_SECRET_ACCESS_KEY
+          valueFrom:
+            secretKeyRef:
+              name: team-manager-test-s3
+              key: secret-access-key
+      securityContext:
+        allowPrivilegeEscalation: false
+        capabilities:
+          drop: ["ALL"]
+        seccompProfile:
+          type: RuntimeDefault
+      volumeMounts:
+        # RAM-backed scratch space for the SpielerPlus session cookie, so it
+        # never touches the node's disk and vanishes with the Pod. Write it
+        # interactively, e.g.:
+        #   kubectl exec -it -n <ns> spielerplus-import-debug -- sh -c 'umask 077; cat > /secrets/cookie'
+        # (paste the Cookie header value, then Enter + Ctrl-D)
+        - name: secrets
+          mountPath: /secrets
+        - name: work
+          mountPath: /work
+      resources:
+        requests:
+          cpu: 250m
+          memory: 512Mi
+        limits:
+          cpu: "1"
+          memory: 1Gi
+    # Optional login helper (see ../loginproxy and loginproxy.yaml): waits
+    # until the builder container has built /work/loginproxy, then serves it.
+    # It deliberately gets none of the DB/S3 credentials - it only shares
+    # /secrets, where it writes the captured cookie and page captures.
+    #   kubectl exec -n <ns> spielerplus-import-debug -c builder -- \
+    #     sh -c 'cd /root/spielerplus-import && go build -o /work/loginproxy ./loginproxy'
+    - name: loginproxy
+      image: golang:1.26.8-bookworm
+      command: ["sh", "-c", "while [ ! -x /work/loginproxy ]; do sleep 2; done; exec /work/loginproxy"]
+      ports:
+        - name: http
+          containerPort: 8080
+      securityContext:
+        allowPrivilegeEscalation: false
+        capabilities:
+          drop: ["ALL"]
+        seccompProfile:
+          type: RuntimeDefault
+      volumeMounts:
+        - name: secrets
+          mountPath: /secrets
+        - name: work
+          mountPath: /work
+          readOnly: true
+      resources:
+        requests:
+          cpu: 50m
+          memory: 64Mi
+        limits:
+          cpu: 500m
+          memory: 256Mi
+  volumes:
+    # RAM-backed: the session cookie and the page captures (which contain
+    # members' personal data) never touch the node's disk.
+    - name: secrets
+      emptyDir:
+        medium: Memory
+        sizeLimit: 64Mi
+    - name: work
+      emptyDir: {}
