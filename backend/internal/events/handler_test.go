@@ -178,6 +178,73 @@ func TestEventHandler_CreateEvent_RejectsEndTimeNotAfterStartTime(t *testing.T) 
 	}
 }
 
+// A multi-day event's startTime is its start on the first day and endTime
+// its end on the last day, so "Fri 20:00 - Sun 17:00" is valid -- the old
+// single-day rule rejected it.
+func TestEventHandler_CreateEvent_MultiDayAllowsEndTimeNotAfterStartTime(t *testing.T) {
+	t.Parallel()
+	var called bool
+	h := events.NewHandler(&mockEventService{
+		createEvent: func(context.Context, string, string, *gen.CreateEventJSONRequestBody) (*gen.TeamEvent, error) {
+			called = true
+			return &gen.TeamEvent{}, nil
+		},
+	}, slog.Default())
+
+	body := &gen.CreateEventJSONRequestBody{
+		Type:            gen.Training,
+		Title:           "Trainingslager",
+		Date:            openapi_types.Date{Time: time.Date(2026, 11, 13, 0, 0, 0, 0, time.UTC)},
+		MultiDayEndDate: &openapi_types.Date{Time: time.Date(2026, 11, 15, 0, 0, 0, 0, time.UTC)},
+		StartTime:       ptr("20:00"),
+		EndTime:         ptr("17:00"),
+	}
+	_, err := h.CreateEvent(ctxWithUser(), gen.CreateEventRequestObject{TeamId: uuid.New(), Body: body})
+	require.NoError(t, err)
+	assert.True(t, called, "a valid multi-day event must reach the service")
+}
+
+// A "span" ending on its own start day is single-day, so the end-after-start
+// rule still applies to it.
+func TestEventHandler_CreateEvent_SameDaySpanStillRejectsEndTimeNotAfterStartTime(t *testing.T) {
+	t.Parallel()
+	h := events.NewHandler(&mockEventService{}, slog.Default())
+
+	day := time.Date(2026, 11, 13, 0, 0, 0, 0, time.UTC)
+	body := &gen.CreateEventJSONRequestBody{
+		Type:            gen.Training,
+		Title:           "Practice",
+		Date:            openapi_types.Date{Time: day},
+		MultiDayEndDate: &openapi_types.Date{Time: day},
+		StartTime:       ptr("20:00"),
+		EndTime:         ptr("17:00"),
+	}
+	_, err := h.CreateEvent(ctxWithUser(), gen.CreateEventRequestObject{TeamId: uuid.New(), Body: body})
+	require.Error(t, err)
+	var apiErr *apierror.APIError
+	require.ErrorAs(t, err, &apiErr)
+	assert.Equal(t, http.StatusBadRequest, apiErr.Status)
+}
+
+// UpdateEvent cannot judge the pair on its own (the stored date/end date
+// decide), so it hands it to the service and the DB CHECK; the CHECK's
+// violation surfaces as a 400.
+func TestEventHandler_UpdateEvent_LeavesTimePairToTheDatabase(t *testing.T) {
+	t.Parallel()
+	h := events.NewHandler(&mockEventService{
+		updateEvent: func(context.Context, string, string, string, string, *gen.UpdateEventJSONRequestBody) (*gen.TeamEvent, error) {
+			return nil, events.ErrEndTimeBeforeStartTime
+		},
+	}, slog.Default())
+
+	body := &gen.UpdateEventJSONRequestBody{StartTime: ptr("20:00"), EndTime: ptr("17:00")}
+	_, err := h.UpdateEvent(ctxWithUser(), gen.UpdateEventRequestObject{TeamId: uuid.New(), EventId: uuid.New(), Body: body})
+	require.Error(t, err)
+	var apiErr *apierror.APIError
+	require.ErrorAs(t, err, &apiErr)
+	assert.Equal(t, http.StatusBadRequest, apiErr.Status)
+}
+
 func TestEventHandler_CreateEvent_RejectsTooManyNominatedRoleIds(t *testing.T) {
 	t.Parallel()
 	h := events.NewHandler(&mockEventService{}, slog.Default())

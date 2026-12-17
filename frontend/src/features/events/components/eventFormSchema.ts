@@ -47,6 +47,7 @@ interface EventFormRefineInput {
   repeatWeeks?: number | undefined;
   repeatMode?: 'weeks' | 'until' | undefined;
   repeatEndDate?: string | undefined;
+  seriesId?: string | null | undefined;
 }
 
 function validateDateField(data: EventFormRefineInput, ctx: z.RefinementCtx) {
@@ -97,6 +98,20 @@ function validateMultiDayEndDate(data: EventFormRefineInput, ctx: z.RefinementCt
   }
 }
 
+// True when the form describes an event that really spans several days: a
+// non-recurring event outside any series (the server rejects a span on a
+// series occurrence) whose valid multi-day end date is after its date.
+function spansMultipleDays(data: EventFormRefineInput): boolean {
+  return (
+    !data.recurring &&
+    !data.seriesId &&
+    !!data.multiDayEndDate &&
+    validDate(data.multiDayEndDate) &&
+    validDate(data.date) &&
+    data.multiDayEndDate > data.date
+  );
+}
+
 // Parses+validates start/meet/end times and their relative ordering. Returns
 // the parsed minute values so callers don't need to reparse.
 function validateTimeFields(data: EventFormRefineInput, ctx: z.RefinementCtx) {
@@ -113,7 +128,10 @@ function validateTimeFields(data: EventFormRefineInput, ctx: z.RefinementCtx) {
   if (data.meetT && meetMin === null) {
     ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['meetT'], message: t('validation.eventMeetTimeInvalid') });
   }
-  if (startMin !== null && endMin !== null && endMin <= startMin) {
+  // A multi-day event's start is on its first day and its end on its last
+  // day ("Fri 20:00 - Sun 17:00"), so only a single-day event must end after
+  // it starts -- same rule as the server's events_end_after_start_time CHECK.
+  if (startMin !== null && endMin !== null && endMin <= startMin && !spansMultipleDays(data)) {
     ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['endT'], message: t('validation.eventEndBeforeStart') });
   }
   if (meetMin !== null && startMin !== null && meetMin > startMin) {

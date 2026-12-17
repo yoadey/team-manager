@@ -31,13 +31,14 @@ const pgCheckViolation = "23514"
 // mapping is deliberately guarded against via ConstraintName.
 const eventsEndAfterStartTimeConstraint = "events_end_after_start_time"
 
-// ErrEndTimeBeforeStartTime is returned when a partial UpdateEvent would
-// leave end_time <= start_time (violates the events_end_after_start_time
-// CHECK constraint). The handler validates this when both fields are present
-// in the same request, but a partial update (only one of startTime/endTime)
-// can only be caught here, since the merge happens inside the UPDATE
-// statement itself -- see absences' identical ErrInvalidDateRange pattern.
-var ErrEndTimeBeforeStartTime = errors.New("endTime: must be after startTime")
+// ErrEndTimeBeforeStartTime is returned when a single-day event would end up
+// with end_time <= start_time (violates the events_end_after_start_time CHECK
+// constraint, which since migration 00038 exempts multi-day rows: their
+// end_time is the end on the last day). CreateEvent validates this up front;
+// an update can only be judged on the merged row, so it is caught here, since
+// the merge happens inside the UPDATE statement itself -- see absences'
+// identical ErrInvalidDateRange pattern.
+var ErrEndTimeBeforeStartTime = errors.New("endTime: must be after startTime unless the event spans multiple days")
 
 // eventsEndDateAfterDateConstraint is the CHECK constraint added by
 // migration 00025, guarding end_date >= date -- mirrors

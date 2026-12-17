@@ -99,7 +99,7 @@ func (h *Handler) CreateEvent(ctx context.Context, request gen.CreateEventReques
 	if request.Body.Date.IsZero() {
 		return nil, apierror.BadRequest("date: is required")
 	}
-	if err := validateEventFields(request.Body.Location, request.Body.Note, request.Body.MeetTime, request.Body.StartTime, request.Body.EndTime, request.Body.ResponseMode); err != nil {
+	if err := validateEventFields(request.Body.Location, request.Body.Note, request.Body.MeetTime, request.Body.StartTime, request.Body.EndTime, request.Body.ResponseMode, createTimePairRule(request.Body)); err != nil {
 		return nil, apierror.BadRequest(err.Error())
 	}
 	if request.Body.NominatedRoleIds != nil {
@@ -190,7 +190,12 @@ func (h *Handler) UpdateEvent(ctx context.Context, request gen.UpdateEventReques
 	if request.Body.Type != nil && !request.Body.Type.Valid() {
 		return nil, apierror.BadRequest("type: not a valid event type")
 	}
-	if err := validateEventFields(request.Body.Location, request.Body.Note, request.Body.MeetTime, request.Body.StartTime, request.Body.EndTime, request.Body.ResponseMode); err != nil {
+	// A partial update can change any subset of date/multiDayEndDate/
+	// startTime/endTime, so only the merged row can tell whether an end time
+	// not after the start time is allowed (it is for a multi-day event, see
+	// validateEventTimeFields) -- the events_end_after_start_time CHECK
+	// decides, and the repository maps its violation to the same 400.
+	if err := validateEventFields(request.Body.Location, request.Body.Note, request.Body.MeetTime, request.Body.StartTime, request.Body.EndTime, request.Body.ResponseMode, timePairUnchecked); err != nil {
 		return nil, apierror.BadRequest(err.Error())
 	}
 	if request.Body.NominatedRoleIds != nil {
@@ -501,11 +506,11 @@ var errInvalidResponseMode = errors.New("responseMode: not a valid response mode
 // by CreateEvent and UpdateEvent. No request-schema validator is wired into
 // the router (see events/service.go), so these are the only enforcement point
 // for the openapi.yaml-declared constraints on these fields.
-func validateEventFields(location, note, meetTime, startTime, endTime *string, responseMode *gen.ResponseMode) error {
+func validateEventFields(location, note, meetTime, startTime, endTime *string, responseMode *gen.ResponseMode, pair timePairRule) error {
 	if err := validateEventTextFields(location, note); err != nil {
 		return err
 	}
-	if err := validateEventTimeFields(meetTime, startTime, endTime); err != nil {
+	if err := validateEventTimeFields(meetTime, startTime, endTime, pair); err != nil {
 		return err
 	}
 	if responseMode != nil && !responseMode.Valid() {
@@ -529,8 +534,27 @@ func validateEventTextFields(location, note *string) error {
 	return nil
 }
 
-// validateEventTimeFields validates the optional HH:MM time-of-day fields.
-func validateEventTimeFields(meetTime, startTime, endTime *string) error {
+// timePairRule says how validateEventTimeFields treats an end time that is
+// not after the start time.
+type timePairRule int
+
+const (
+	// timePairSingleDay rejects it: a single-day event must end after it
+	// starts.
+	timePairSingleDay timePairRule = iota
+	// timePairMultiDay allows it: a multi-day event's startTime is its start
+	// on the first day and endTime its end on the last day (the reading the
+	// calendar exports use), so "Fri 20:00 - Sun 17:00" is valid.
+	timePairMultiDay
+	// timePairUnchecked leaves the pair to the events_end_after_start_time
+	// CHECK, for partial updates whose merged date/end date the handler
+	// cannot see.
+	timePairUnchecked
+)
+
+// validateEventTimeFields validates the optional HH:MM time-of-day fields and,
+// per pair, their order.
+func validateEventTimeFields(meetTime, startTime, endTime *string, pair timePairRule) error {
 	if meetTime != nil && *meetTime != "" {
 		if err := validate.TimeOfDay(*meetTime, "meetTime"); err != nil {
 			return fmt.Errorf("%w", err)
@@ -546,10 +570,25 @@ func validateEventTimeFields(meetTime, startTime, endTime *string) error {
 			return fmt.Errorf("%w", err)
 		}
 	}
-	if startTime != nil && *startTime != "" && endTime != nil && *endTime != "" && *endTime <= *startTime {
+	return checkTimePairOrder(startTime, endTime, pair)
+}
+
+// checkTimePairOrder enforces end > start for a single-day event (see
+// timePairRule).
+func checkTimePairOrder(startTime, endTime *string, pair timePairRule) error {
+	if pair == timePairSingleDay && startTime != nil && *startTime != "" && endTime != nil && *endTime != "" && *endTime <= *startTime {
 		return ErrEndTimeBeforeStartTime
 	}
 	return nil
+}
+
+// createTimePairRule picks the time-order rule for a create request: a
+// multiDayEndDate after date makes it a multi-day event.
+func createTimePairRule(body *gen.CreateEventJSONRequestBody) timePairRule {
+	if body.MultiDayEndDate != nil && body.MultiDayEndDate.After(body.Date.Time) {
+		return timePairMultiDay
+	}
+	return timePairSingleDay
 }
 
 // ─── helpers ────────────────────────────────────────────────────────────────

@@ -67,3 +67,39 @@ describe('eventFormSchema multiDayEndDate validation', () => {
     expect(result.success).toBe(true);
   });
 });
+
+describe('eventFormSchema end-after-start rule', () => {
+  const endIssue = (values: Record<string, unknown>) => {
+    const result = eventFormSchema.safeParse(baseValues(values));
+    return result.success ? undefined : result.error.issues.find((i) => i.path[0] === 'endT');
+  };
+
+  it('rejects a single-day event ending before it starts', () => {
+    expect(endIssue({ startT: '20:00', endT: '17:00' })).toBeDefined();
+  });
+
+  it('rejects a single-day event ending when it starts', () => {
+    expect(endIssue({ startT: '20:00', endT: '20:00' })).toBeDefined();
+  });
+
+  it('accepts a multi-day event ending earlier in the day than it starts', () => {
+    expect(endIssue({ multiDayEndDate: '2026-08-16', startT: '20:00', endT: '17:00' })).toBeUndefined();
+  });
+
+  it('still applies the rule when the span ends on its start day', () => {
+    expect(endIssue({ multiDayEndDate: '2026-08-14', startT: '20:00', endT: '17:00' })).toBeDefined();
+  });
+
+  it('still applies the rule to a recurring event, which cannot span days', () => {
+    expect(endIssue({ recurring: true, multiDayEndDate: '2026-08-16', startT: '20:00', endT: '17:00' })).toBeDefined();
+  });
+});
+
+describe('eventFormSchema end-after-start rule on series occurrences', () => {
+  it('still applies the rule to a series occurrence, which the server never lets span days', () => {
+    const result = eventFormSchema.safeParse(
+      baseValues({ seriesId: 'series-1', multiDayEndDate: '2026-08-16', startT: '20:00', endT: '17:00' }),
+    );
+    expect(result.success ? undefined : result.error.issues.find((i) => i.path[0] === 'endT')).toBeDefined();
+  });
+});
