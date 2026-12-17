@@ -22,7 +22,9 @@ without requiring self-registration or email verification.
 #### Scenario: Existing account is left alone
 - **WHEN** the tool imports a SpielerPlus member whose email already has a
   Teamverwaltung `users` row
-- **THEN** no new user is created and the existing row is not modified
+- **THEN** no new user is created and none of the existing row's values is
+  overwritten
+- **AND** only a birthday that is still empty is filled in from SpielerPlus
 
 ### Requirement: Re-running the import does not duplicate data
 Running the tool again against the same SpielerPlus data and the same Teamverwaltung
@@ -106,75 +108,109 @@ write occurs.
 - **THEN** the run aborts before any database write, with an error naming both the
   expected and detected team
 
+### Requirement: Finances are read from SpielerPlus's teamfund API, read-only
+SpielerPlus serves its cashbox through a JSON REST API (the "teamfund" app) rather
+than server-rendered pages. The tool MUST read the ledger, dues, penalty catalog and
+punishments from that API using only GET requests, authenticating with a
+short-lived token minted from the captured session, and MUST NOT call any endpoint
+that creates or changes SpielerPlus data.
+
+#### Scenario: The API token expires mid-run
+- **WHEN** the teamfund API answers a request with 401
+- **THEN** the tool mints a fresh token from the session once and retries the
+  request
+- **AND** a second 401 aborts the finance import with a "capture a fresh session"
+  error
+
+#### Scenario: SpielerPlus rotates session cookies
+- **WHEN** minting a token rotates the session's cookies and the session was read
+  from a cookie file
+- **THEN** the rotated cookies replace the old ones in the tool's own requests and
+  are written back to that file
+
 ### Requirement: Cashbox transactions are imported as Teamverwaltung transactions
-The tool MUST import the team's SpielerPlus cashbox ledger into Teamverwaltung's
-`transactions`, preserving title, date, amount, and income/expense direction.
+The tool MUST import the team's SpielerPlus ledger into Teamverwaltung's
+`transactions`, preserving title, booking date, amount, and direction. An entry
+that was reversed, and its reversal, MUST NOT be imported (the pair nets to zero).
+For an entry booked for a member, the member's name MUST be kept in the title,
+since `transactions` has no member column.
 
-#### Scenario: An expense transaction is imported
-- **WHEN** the SpielerPlus cashbox shows a ledger entry with a negative amount
+#### Scenario: A withdrawal is imported
+- **WHEN** the ledger contains a withdrawal
 - **THEN** a `transactions` row is created with `type = 'expense'` and a positive
-  `amount` equal to the entry's absolute value
+  `amount`
 
-#### Scenario: An income transaction is imported
-- **WHEN** the SpielerPlus cashbox shows a ledger entry with a non-negative amount
+#### Scenario: A deposit is imported
+- **WHEN** the ledger contains a deposit
 - **THEN** a `transactions` row is created with `type = 'income'`
 
-### Requirement: Membership dues are imported one row per due column
-The tool MUST import SpielerPlus's per-member membership-dues matrix into
-Teamverwaltung's `contributions`, one row per (member, due column), using the
-column's label as the contribution's name. The tool MUST track imported dues in
-its local idempotency state, since `contributions` has no natural unique key to
-dedupe on.
+#### Scenario: A reversed entry is skipped
+- **WHEN** a ledger entry is marked reversed, or is itself the reversal of another
+- **THEN** no `transactions` row is created for it and the skip is reported
 
-#### Scenario: A member with multiple simultaneous dues
-- **WHEN** a member has more than one SpielerPlus due column
-- **THEN** each column is imported as its own `contributions` row for that member
+### Requirement: Membership dues are imported one row per due and member
+The tool MUST import each SpielerPlus due as one `contributions` row per member
+listed on it (name, amount, due date and archive flag taken from the due). Members
+exempted from a due MUST NOT get a row. The tool MUST track imported dues in its
+local idempotency state, since `contributions` has no natural unique key.
+
+#### Scenario: A due with several members
+- **WHEN** a due lists several members with status paid or open
+- **THEN** each of them gets their own `contributions` row for that due
+
+#### Scenario: An exempted member
+- **WHEN** a member is exempted from a due
+- **THEN** no `contributions` row is created for them and the summary counts it
 
 #### Scenario: Re-running the import does not duplicate a due
 - **WHEN** the tool is run twice against unchanged SpielerPlus dues data
-- **THEN** the second run creates no additional `contributions` rows for dues
-  already recorded in the idempotency state from the first run
+- **THEN** the second run creates no additional `contributions` rows
 
-### Requirement: Paid status for dues and penalties is not imported
-Since Teamverwaltung derives a contribution's or penalty assignment's paid status
-from income transactions linked to it, rather than storing it directly, the tool
-MUST NOT attempt to link an imported transaction to the due/penalty it may pay.
-Every imported due/penalty MUST be left unlinked, and the tool MUST report, in
-the run summary, how many imported dues/penalties were marked paid on
-SpielerPlus, so an operator knows how many to reconcile by hand.
+### Requirement: Paid status for dues and penalties is carried over
+Teamverwaltung derives paid status from linked income transactions. The tool MUST
+link every imported payment that SpielerPlus allocated to a due or punishment to
+the matching imported `contributions`/`penalty_assignments` row, splitting a
+payment with several allocations, and MUST report anything paid on SpielerPlus
+that it could not link.
 
-#### Scenario: A due paid on SpielerPlus is imported
-- **WHEN** a SpielerPlus due column is marked paid for a member
-- **THEN** the imported `contributions` row has no linked transaction (shows as
-  open in Teamverwaltung)
-- **AND** the run summary's count of paid-on-SpielerPlus-but-unlinked dues
-  includes it
+#### Scenario: A due paid on SpielerPlus
+- **WHEN** a ledger payment is allocated to a member's due
+- **THEN** the imported transaction's `contribution_id` points at that member's
+  imported contribution, so it shows as paid in Teamverwaltung
 
-#### Scenario: A penalty paid on SpielerPlus is imported
-- **WHEN** an assigned punishment is marked paid on SpielerPlus
-- **THEN** the imported `penalty_assignments` row has no linked transaction
-  (shows as open in Teamverwaltung)
-- **AND** the run summary's count of paid-on-SpielerPlus-but-unlinked penalties
-  includes it
+#### Scenario: One payment covering several dues
+- **WHEN** a single payment is allocated to more than one due
+- **THEN** one transaction per allocation is created, each linked to its own
+  contribution, plus an unlinked remainder if the allocations do not cover the
+  whole payment, and their amounts add up to the original payment
 
-### Requirement: Penalties are imported with best-effort name matching
-The tool MUST import SpielerPlus's penalty catalog into Teamverwaltung's
-`penalties`, and assigned punishments into `penalty_assignments`. Since
-SpielerPlus identifies an assigned punishment's member by display name only (no
-id or profile link), an assignment MUST be matched to the imported roster by an
-exact match on member name; an assignment whose name does not match any imported
-member MUST be skipped and reported, not imported against a guessed member.
+#### Scenario: A due marked paid without a ledger entry
+- **WHEN** a due is paid on SpielerPlus but no imported payment covers it
+- **THEN** its contribution is left open and the run summary counts it
 
-#### Scenario: An assignment matches an imported member by name
-- **WHEN** an assigned punishment's member name exactly matches an imported
-  member's name
-- **THEN** a `penalty_assignments` row is created for that member
+### Requirement: Finance records are matched to members by name
+The teamfund API uses its own member ids, unrelated to the roster's. A due,
+punishment or payment MUST be matched to the imported roster by member name
+(exact first, then ignoring case and repeated whitespace, then SpielerPlus's
+"original name"); a record whose member matches no imported member MUST be skipped
+and reported, never imported against a guessed member.
 
-#### Scenario: An assignment's name does not match any imported member
-- **WHEN** an assigned punishment's member name does not exactly match any
-  imported member's name
-- **THEN** the tool skips that assignment, logs it in the run summary, and
-  continues importing the remaining records
+#### Scenario: A name matches an imported member
+- **WHEN** a due's member name equals an imported member's name
+- **THEN** the contribution is created for that member
+
+#### Scenario: A name matches no imported member
+- **WHEN** a punishment's member name matches no imported member
+- **THEN** the tool skips it, reports it in the run summary, and continues
+
+### Requirement: Only money-valued penalties are imported
+Teamverwaltung's penalties carry a money amount. Catalog entries and punishments
+that are material (e.g. "a cake") or have no fixed amount MUST NOT be imported as
+penalties, and MUST be reported.
+
+#### Scenario: A material catalog entry
+- **WHEN** a catalog entry is of type material
+- **THEN** no `penalties` row is created for it and the skip is reported
 
 ### Requirement: Event location is imported from the event's own detail page
 An event's location is not present on the events list page. The tool MUST fetch
@@ -214,16 +250,22 @@ Teamverwaltung rather than collapsing onto a single day.
 - **WHEN** an event's end time is on a later calendar day than its start date
 - **THEN** the imported `events` row's end date is set to that later day
 
+#### Scenario: A multi-day event ends earlier in the day than it starts
+- **WHEN** a multi-day event's end time-of-day is not after its start time-of-day
+  (e.g. Friday 20:00 to Sunday 17:00)
+- **THEN** the event is imported with its start time and end date but without an
+  end time, the change is logged, and the run continues
+
 #### Scenario: An event's end time has no distinct later date
 - **WHEN** an event's end time carries no date, or one that is not later than its
   start date
 - **THEN** the imported `events` row's end date is left unset
 
-### Requirement: Member photos are imported for newly created users when configured
-When object-store configuration is provided, the tool MUST upload each newly
-created member's SpielerPlus profile photo to the same object store
-Teamverwaltung's backend uses, under the same key convention, and point that
-user's `photo_object_key` at it.
+### Requirement: Member photos fill missing photos when configured
+When object-store configuration is provided, the tool MUST upload a member's
+SpielerPlus profile photo, for a newly created user or an existing one with no
+photo yet, to the same object store Teamverwaltung's backend uses, under the same
+key convention, and point that user's `photo_object_key` at it.
 
 #### Scenario: A newly created member has a photo
 - **WHEN** object-store configuration is present and a newly created member has
@@ -240,13 +282,45 @@ user's `photo_object_key` at it.
 - **WHEN** a member's SpielerPlus profile shows the generic placeholder photo
 - **THEN** no photo is uploaded for that member
 
-#### Scenario: An existing account is not touched
-- **WHEN** an imported member's email already has an existing Teamverwaltung
-  `users` row
-- **THEN** that user's existing photo (if any) is left unchanged, even if
-  object-store configuration is present and the SpielerPlus profile has a photo
+#### Scenario: An existing photo is not replaced
+- **WHEN** an imported member's existing Teamverwaltung account already has a photo
+- **THEN** that photo is left unchanged, even if object-store configuration is
+  present and the SpielerPlus profile has a photo
+
+#### Scenario: An existing account without a photo
+- **WHEN** an imported member's existing account has no photo and the SpielerPlus
+  profile has one
+- **THEN** the SpielerPlus photo is uploaded and set for that account
 
 #### Scenario: A photo fetch, validation, or upload failure is not fatal
 - **WHEN** fetching, validating, or uploading a member's photo fails
 - **THEN** the tool skips that member's photo, logs it in the run summary, and
   continues importing the remaining records
+
+### Requirement: Absence date formats seen on live accounts are understood
+Besides "DD.MM - DD.MM.YY", the tool MUST understand a weekly-recurring absence's
+"Weekday (DD.MM.YY - DD.MM.YY)" and an open-ended "ab DD.MM.YY" absence. A
+recurring absence MUST be expanded over its whole range, including future
+occurrences. An open-ended absence MUST be imported with an end one year after its
+start (Teamverwaltung requires an end date), and logged.
+
+#### Scenario: A weekly-recurring absence
+- **WHEN** an absence reads "Samstags (11.10.26 - 07.02.27)"
+- **THEN** one single-day absence is imported for every Saturday in that range
+
+#### Scenario: An open-ended absence
+- **WHEN** an absence reads "ab 01.03.27"
+- **THEN** it is imported from 01.03.2027 to 01.03.2028 and the assumption is logged
+
+### Requirement: A login helper captures the session without handling secrets
+The tool MAY be accompanied by a LAN-only login proxy in front of SpielerPlus. That
+proxy MUST store the logged-in session cookie only in a private file on
+memory-backed storage, MUST NOT store or log request bodies (they carry the
+password), headers, or the cookie value, and MUST NOT have access to the database
+or object-store credentials.
+
+#### Scenario: Operator logs in through the proxy
+- **WHEN** the operator logs into SpielerPlus through the proxy and a logged-in
+  page loads
+- **THEN** the session cookie is written to the cookie file, and the proxy's status
+  page reports only that a session was captured

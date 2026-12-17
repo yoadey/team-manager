@@ -164,6 +164,9 @@
 ## 4a. Finances (`spielerplus/finances.go`, `spielerplus/dues.go`,
       `spielerplus/punishments.go`, `db/finances.go`)
 
+> Superseded by group 7: SpielerPlus moved its cashbox to a REST API in late 2026,
+> and these HTML parsers were removed. Kept for history.
+
 - [x] 4a.1 Parse the cashbox ledger (`GET /cashbox`, paginated via
       `<ul class="pagination">` `?page=N&per-page=25`) into `Transaction` records
       (title, date, amount, income/expense from the amount's sign). **Confirmed
@@ -283,12 +286,12 @@
 - [x] 6.2 `cd tools/spielerplus-import && go build ./... && go vet ./...` passes.
 - [x] 6.3 `go test ./...` passes (HTML-fixture parsing tests, role-mapping/idempotency
       logic tests).
-- [ ] 6.4 Manual dry-run against a local/staging Postgres (e.g. `docker compose`) with
-      a disposable team; inspect the would-write summary. **Not run** — this sandbox
-      has no Docker/Postgres daemon available; do this against a real staging DB
-      before any production run.
-- [ ] 6.5 Manual real run against the same disposable team/DB; verify rows via `psql`;
-      re-run and confirm no duplicates are created. **Not run**, same reason as 6.4.
+- [x] 6.4 Manual dry-run against a staging Postgres with a real team: done against
+      team-manager-test (2026-12-16), twice, see group 7.
+- [x] 6.5 Real run against team-manager-test; rows verified via `psql` (ledger
+      balance equals SpielerPlus's, paid/open dues match). The first real run aborted
+      on an event CHECK violation (7.7); the resumed run skipped the 124 events
+      already recorded in the state file, confirming no duplicates.
 - [ ] 6.6 End-to-end: a pre-created user completes `POST /auth/forgot-password` →
       reset → login, and sees their imported events/attendance/absences in the
       Teamverwaltung frontend. **Not run** — depends on 6.4/6.5 having created real
@@ -296,3 +299,26 @@
 - [x] 6.7 Confirm existing backend CI gates (`make test`, `make lint`, `make build`,
       frontend `npm run lint`/`typecheck`/`test`/`build`) are untouched — this change
       adds no files under `backend/` or `frontend/` (verified via `git status`).
+
+## 7. Live-run follow-ups (December 2026)
+
+- [x] 7.1 Read finances from the teamfund REST API (`spielerplus/teamfund.go`):
+      token mint via `/auth/refresh-token`, team id via `/api/user/meta`, paginated
+      GET-only list reads, one re-mint on 401; remove the HTML finance parsers.
+- [x] 7.2 Import dues as one contribution per (due, member) with due date and
+      archive flag; skip exempted members.
+- [x] 7.3 Link payments to the contributions/penalty assignments they settled;
+      split multi-allocation payments; report paid-but-unlinked records.
+- [x] 7.4 Match finance records to members by name (exact, normalized, original
+      name); keep departed members' payments as unlinked transactions.
+- [x] 7.5 Name-keyed session cookie jar; `SPIELERPLUS_SESSION_COOKIE_FILE` with
+      rotation write-back.
+- [x] 7.6 `loginproxy/` + `deploy/loginproxy.yaml`; debug Pod gets S3 via
+      `secretKeyRef`, a tmpfs for the cookie, and a hardened securityContext.
+- [x] 7.7 Drop a multi-day event's end time when it is not after its start time
+      (`events_end_after_start_time`), logged instead of aborting the run.
+- [x] 7.8 Parse "Weekday (DD.MM.YY - DD.MM.YY)" and "ab DD.MM.YY" absences; expand
+      recurring absences over their whole range.
+- [x] 7.9 Fill a missing birthday/photo on existing accounts, never overwrite;
+      treat a "-" birthday as unset.
+- [x] 7.10 Unit tests for 7.1-7.9 (`go test ./...` passes).

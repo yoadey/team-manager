@@ -283,6 +283,57 @@ date, anchored to the start day rather than a possibly-distant reference - a
 same-day result (or a resolution failure) leaves `Event.EndDate` unset, so only a
 genuinely later end day is ever imported as multi-day.
 
+**Live run against a real account (December 2026) changed several decisions.**
+The first full run against a live SpielerPlus team (dry run, then a real run into
+team-manager-test) surfaced the following, each now reflected in the spec delta:
+
+- *Finances moved to an API.* SpielerPlus replaced the server-rendered `/cashbox`,
+  `/cashbox/dues`, `/punishment-catalog/index` and `/punishments/index` pages with a
+  Nuxt app (`/nu/teamfund`) backed by a JSON:API REST service
+  (`teamplus-main.service.spielerplus.de/api/v1/teams/{team}/teamfund/...`). The old
+  HTML parsers found nothing, so they were removed and the importer now reads that
+  API with GET requests only. Auth is a 10-minute bearer JWT minted via
+  `GET /auth/refresh-token` from the normal session; `{team}` comes from
+  `GET /api/user/meta`. `POST .../teamfund/ledger` is the ledger-*creation*
+  onboarding call and is deliberately never used.
+- *Paid status is carried over after all.* The API exposes each payment's
+  allocations (`source_type` `due_member`/`punishment`), which removes the reason for
+  the earlier "never link, report instead" decision: matching is no longer a guess
+  from title text but SpielerPlus's own record. Payments are linked via
+  `transactions.contribution_id`/`penalty_assignment_id`; a payment allocated to
+  several dues is split per allocation because a Teamverwaltung transaction links to
+  at most one target. Verified on the live run: the imported ledger's balance equals
+  SpielerPlus's to the cent, and paid/open counts match.
+- *Members are joined by name for finances.* The API's member ids are unrelated to
+  the roster's `/user/view?id=` ids, so finance records join by name (exact, then
+  normalized, then SpielerPlus's "original name"). Records of members who already
+  left the team are kept as unlinked transactions, with the name in the title.
+- *Session cookies rotate.* Every token mint rotates `_identity_token`/
+  `_identity_refresh_token`. Go's standard cookie jar keys host-only cookies (how a
+  captured header must be seeded) separately from `Domain=.spielerplus.de` ones (how
+  rotations arrive) and would send both, stale first. The client therefore uses a
+  small name-keyed jar, and `SPIELERPLUS_SESSION_COOKIE_FILE` both reads the session
+  from a file and persists rotations back to it, so a real run after a dry run still
+  has a valid refresh token.
+- *A login proxy replaces copying cookies out of DevTools.* `loginproxy/` runs as a
+  second, credential-less container in the debug Pod behind a LAN-only ingress. It
+  writes the cookie to a tmpfs file and saves page captures for selector checks,
+  never request bodies or headers.
+- *Multi-day events can end earlier in the day than they start.* Teamverwaltung's
+  `start_time`/`end_time` apply to every day of a multi-day event, and
+  `events_end_after_start_time` rejects end <= start even with `end_date` set. A
+  "Fri 20:00 - Sun 17:00" training camp aborted the first real run (a dry run cannot
+  catch CHECK violations). The importer now drops such an end time and logs it; the
+  underlying limitation is tracked as its own change in the app.
+- *Absence formats.* The recurring tab renders "Samstags (DD.MM.YY - DD.MM.YY)" with
+  the weekday in the date text, not the reason, and open-ended absences render as
+  "ab DD.MM.YY". Both are parsed now; recurring absences are expanded over their whole
+  range (previously cut off at "now", silently dropping planned future occurrences),
+  and open-ended ones get a one-year span because `absences.to_date` is required.
+- *Gaps on existing accounts are filled.* Accounts created by an earlier importer
+  version had no birthday/photo. Existing accounts now get a missing birthday or
+  photo filled in; a value already present is never overwritten.
+
 ## Risks / Trade-offs
 
 - **Scraping fragility**: SpielerPlus can change its markup at any time and silently
