@@ -8,6 +8,7 @@ import { parseDateOnlyLocal, todayLocalDate } from '@/utils/date';
 import { getIntlLocale, getLocale, subscribeLocale, t } from '@/i18n';
 import type { TeamEvent } from '@/features/events';
 import { isRsvpCutoffPassed, isEventPast } from '@/features/events/rsvpCutoff';
+import { eventTimeRange } from '@/features/events/timeRange';
 import type { NewsItem } from '@/features/news';
 import type { AttendanceStatus } from '@/types';
 import { Av, Chip, Sym, metaItem } from './ui';
@@ -170,7 +171,7 @@ export const EventCard = memo(function EventCard({ e }: { e: TeamEvent }) {
               flexWrap: 'wrap',
             }}
           >
-            {metaItem('schedule', hhmm(e.startTime) + '–' + hhmm(e.endTime), 'time')}
+            {metaItem('schedule', eventTimeRange(e), 'time')}
             {e.meetTime ? metaItem('login', t('events.meetTime', { time: hhmm(e.meetTime) }), 'meet') : null}
             {e.location && !compact ? metaItem('place', e.location, 'loc') : null}
           </Box>

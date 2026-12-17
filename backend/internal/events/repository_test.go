@@ -765,6 +765,48 @@ func TestEventRepository_UpdateEvent_PartialUpdate_RejectsEndBeforeStart(t *test
 	require.ErrorIs(t, err, events.ErrEndTimeBeforeStartTime)
 }
 
+// Since migration 00038 the events_end_after_start_time CHECK exempts
+// multi-day rows: their end_time is the end on the last day. Clearing the
+// span turns the row back into a single-day event, which the CHECK rejects
+// again -- mapped to the same ErrEndTimeBeforeStartTime.
+func TestEventRepository_MultiDayEvent_EndTimeNotAfterStartTime(t *testing.T) {
+	t.Parallel()
+
+	pool := testutil.NewTestDB(t)
+	repo := events.NewRepository(pool)
+	ctx := context.Background()
+
+	teamID := "46464646-4646-4646-4646-464646464646"
+	_, err := pool.Exec(ctx, `INSERT INTO teams (id, name) VALUES ($1, 'Multi-Day Team')`, teamID)
+	require.NoError(t, err)
+
+	start := time.Now().UTC().Truncate(24*time.Hour).AddDate(0, 0, 7)
+	end := start.AddDate(0, 0, 2)
+	startTime, endTime := "20:00", "17:00"
+	params := makeCreateParams("Trainingslager", start)
+	params.EndDate = &end
+	params.StartTime = &startTime
+	params.EndTime = &endTime
+	created, err := repo.CreateEvent(ctx, teamID, &params)
+	require.NoError(t, err, "a multi-day event may end earlier in the day than it starts")
+
+	// Moving the end time later still is fine too.
+	laterEnd := "19:00"
+	_, err = repo.UpdateEvent(ctx, created.Id.String(), teamID, &events.UpdateEventParams{EndTime: &laterEnd}, "single")
+	require.NoError(t, err)
+
+	// Collapsing it to a single day leaves 20:00-19:00, which is invalid.
+	_, err = repo.UpdateEvent(ctx, created.Id.String(), teamID, &events.UpdateEventParams{ClearEndDate: true}, "single")
+	require.ErrorIs(t, err, events.ErrEndTimeBeforeStartTime)
+
+	// A single-day event is still held to end > start.
+	single := makeCreateParams("Practice", start)
+	single.StartTime = &startTime
+	single.EndTime = &endTime
+	_, err = repo.CreateEvent(ctx, teamID, &single)
+	require.Error(t, err)
+}
+
 // Regression test: UpdateEvent matched on the CHECK-violation SQLSTATE
 // alone, with no ConstraintName check -- events/event_series carry two
 // OTHER CHECK constraints on that same SQLSTATE (type IN (...), response_mode

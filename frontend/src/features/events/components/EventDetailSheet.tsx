@@ -12,6 +12,7 @@ import { reportActionError } from '@/utils/errors';
 import { useEventDetailQuery } from '../hooks/useEventQueries';
 import { RsvpCountdown } from './RsvpCountdown';
 import { effectiveRsvpCutoff, isRsvpCutoffPassed, isEventPast } from '../rsvpCutoff';
+import { eventTimeRange } from '../timeRange';
 import { t } from '@/i18n';
 
 type AppApi = SheetProps['app'];
@@ -93,7 +94,7 @@ function EventInfoCard({ event }: { event: TeamEvent }) {
       <Box sx={{ display: 'flex', alignItems: 'center', gap: '12px', p: '13px 14px', background: NEUTRAL.card }}>
         <Sym name="schedule" size={20} color={NEUTRAL.secondary} />
         <Box component="span" sx={{ flex: 1 }}>
-          {t('events.startEnd')} <b>{hhmm(event.startTime) + '–' + hhmm(event.endTime)}</b>
+          {t('events.startEnd')} <b>{eventTimeRange(event)}</b>
         </Box>
       </Box>
       {event.location ? (
