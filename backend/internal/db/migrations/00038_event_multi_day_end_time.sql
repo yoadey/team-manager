@@ -8,8 +8,11 @@
 -- end_date = date counts as single-day.
 --
 -- The new CHECK is strictly weaker than the old one, so every existing row
--- satisfies it; NOT VALID + a separate VALIDATE CONSTRAINT keeps the
--- ACCESS EXCLUSIVE lock short, same pattern as 00025_event_multi_day.
+-- satisfies it. Written as ADD ... NOT VALID + VALIDATE CONSTRAINT to satisfy
+-- the migration-safety lint, same shape as 00025_event_multi_day -- note that
+-- goose runs all of this in one transaction, so the DROP/ADD's ACCESS
+-- EXCLUSIVE lock is held through the VALIDATE scan anyway. Fine for this
+-- table's size; a huge table would need the VALIDATE in a follow-up migration.
 ALTER TABLE events DROP CONSTRAINT IF EXISTS events_end_after_start_time;
 ALTER TABLE events ADD CONSTRAINT events_end_after_start_time
     CHECK (start_time IS NULL OR end_time IS NULL OR end_time > start_time

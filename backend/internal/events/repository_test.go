@@ -718,14 +718,13 @@ func TestEventRepository_SetStatus_Series_DoesNotCancelPastInstances(t *testing.
 	}
 }
 
-// Regression test: the handler's endTime>startTime check only runs when both
-// fields are present in the same PATCH request (see events.validateEventFields);
-// a partial update sending only one of the two fields skipped that check
-// entirely and could persist end_time <= start_time. The
+// Regression test: a partial update sending only one of startTime/endTime
+// could once persist end_time <= start_time. Since the multi-day change the
+// handler no longer checks the pair on update at all (only the merged row can
+// tell whether the event spans several days), so the
 // events_end_after_start_time CHECK constraint (mirroring absences' identical
-// from_date/to_date pattern) must catch this at the DB layer regardless, and
-// UpdateEvent must map the violation to the same ErrEndTimeBeforeStartTime
-// the handler-level check returns.
+// from_date/to_date pattern) is the only guard, and UpdateEvent must map its
+// violation to ErrEndTimeBeforeStartTime.
 func TestEventRepository_UpdateEvent_PartialUpdate_RejectsEndBeforeStart(t *testing.T) {
 	t.Parallel()
 
@@ -805,6 +804,60 @@ func TestEventRepository_MultiDayEvent_EndTimeNotAfterStartTime(t *testing.T) {
 	single.EndTime = &endTime
 	_, err = repo.CreateEvent(ctx, teamID, &single)
 	require.Error(t, err)
+
+	// The edit form's path: one PATCH turns a single-day event into a
+	// multi-day one and sets the inverted times at the same time.
+	plain := makeCreateParams("Turns into a camp", start)
+	plainStart, plainEnd := "18:00", "20:00"
+	plain.StartTime, plain.EndTime = &plainStart, &plainEnd
+	toCamp, err := repo.CreateEvent(ctx, teamID, &plain)
+	require.NoError(t, err)
+	_, err = repo.UpdateEvent(ctx, toCamp.Id.String(), teamID, &events.UpdateEventParams{
+		EndDate:   &end,
+		StartTime: &startTime,
+		EndTime:   &endTime,
+	}, "single")
+	require.NoError(t, err, "making the event multi-day and inverting its times in one update must succeed")
+
+	// Collapsing the span by moving date onto end_date makes it single-day.
+	_, err = repo.UpdateEvent(ctx, toCamp.Id.String(), teamID, &events.UpdateEventParams{Date: &end}, "single")
+	require.ErrorIs(t, err, events.ErrEndTimeBeforeStartTime)
+}
+
+// Series occurrences never carry an end date, so a series-wide update with
+// inverted times must still be rejected -- since the handler no longer checks
+// the pair on update, the CHECK (mapped in updateSeriesEvents) is the guard.
+func TestEventRepository_UpdateEvent_SeriesScope_RejectsEndBeforeStart(t *testing.T) {
+	t.Parallel()
+
+	pool := testutil.NewTestDB(t)
+	repo := events.NewRepository(pool)
+	ctx := context.Background()
+
+	teamID := "47474747-4747-4747-4747-474747474747"
+	_, err := pool.Exec(ctx, `INSERT INTO teams (id, name) VALUES ($1, 'Series Time Team')`, teamID)
+	require.NoError(t, err)
+
+	startTime, endTime := "18:00", "20:00"
+	params := events.CreateEventParams{
+		Type:        "training",
+		Title:       "Weekly Training",
+		Date:        time.Now().UTC().Truncate(24*time.Hour).AddDate(0, 0, 7),
+		StartTime:   &startTime,
+		EndTime:     &endTime,
+		Recurring:   true,
+		RepeatWeeks: 3,
+	}
+	rows, err := repo.CreateSeries(ctx, teamID, &params)
+	require.NoError(t, err)
+	require.Len(t, rows, 3)
+
+	badStart, badEnd := "20:00", "17:00"
+	_, err = repo.UpdateEvent(ctx, rows[0].Id.String(), teamID, &events.UpdateEventParams{
+		StartTime: &badStart,
+		EndTime:   &badEnd,
+	}, "series")
+	require.ErrorIs(t, err, events.ErrEndTimeBeforeStartTime)
 }
 
 // Regression test: UpdateEvent matched on the CHECK-violation SQLSTATE

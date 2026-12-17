@@ -57,7 +57,10 @@ Beim Anlegen oder Bearbeiten eines nicht-wiederkehrenden Termins könnt ihr
 zusätzlich zum Datum ein **Enddatum** angeben, z. B. für ein
 Trainingslager oder eine mehrtägige Fahrt. Der Termin erscheint dann im
 Kalender an jedem Tag des Zeitraums (mit Kennzeichnung „Tag 2/3" usw.) und
-gilt so lange als „anstehend", bis der letzte Tag vorbei ist. Ein
+gilt so lange als „anstehend", bis der letzte Tag vorbei ist. Beginn und
+Ende beziehen sich dann auf den ersten bzw. letzten Tag: ein Trainingslager
+von Freitag 20:00 bis Sonntag 17:00 tragt ihr mit Beginn 20:00 und Ende
+17:00 ein – das Ende darf also früher am Tag liegen als der Beginn. Ein
 mehrtägiger Termin kann nicht gleichzeitig Teil einer wöchentlichen Serie
 sein; um ihn wieder zu einem eintägigen Termin zu machen, das Enddatum-Feld
 beim Bearbeiten einfach leeren.

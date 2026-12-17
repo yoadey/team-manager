@@ -94,3 +94,12 @@ describe('eventFormSchema end-after-start rule', () => {
     expect(endIssue({ recurring: true, multiDayEndDate: '2026-08-16', startT: '20:00', endT: '17:00' })).toBeDefined();
   });
 });
+
+describe('eventFormSchema end-after-start rule on series occurrences', () => {
+  it('still applies the rule to a series occurrence, which the server never lets span days', () => {
+    const result = eventFormSchema.safeParse(
+      baseValues({ seriesId: 'series-1', multiDayEndDate: '2026-08-16', startT: '20:00', endT: '17:00' }),
+    );
+    expect(result.success ? undefined : result.error.issues.find((i) => i.path[0] === 'endT')).toBeDefined();
+  });
+});

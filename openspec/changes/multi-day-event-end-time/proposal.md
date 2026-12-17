@@ -16,9 +16,9 @@ day, ends on the last day": `backend/internal/calendarfeed/ics.go` and
 `multiDayEndDate` + `endTime`. So the data model, the validation and the export
 disagree, and the only way to store such an event today is to drop its end time.
 
-Found while importing a real club's history from SpielerPlus (the importer in
-`tools/spielerplus-import` currently drops the end time of such events to get
-past the constraint).
+Found while importing a real club's history from SpielerPlus: the importer
+(`tools/spielerplus-import`, PR #139, not on `main` yet) has to drop the end
+time of such events to get past the constraint.
 
 ## What Changes
 

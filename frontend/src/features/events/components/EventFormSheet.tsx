@@ -1,4 +1,4 @@
-import { useMemo } from 'react';
+import { useEffect, useMemo } from 'react';
 import Box from '@mui/material/Box';
 import ButtonBase from '@mui/material/ButtonBase';
 import { useForm, type UseFormRegister, type FieldErrors } from 'react-hook-form';
@@ -589,12 +589,26 @@ export function EventFormSheet({ app, sheet }: SheetProps) {
     handleSubmit,
     setValue,
     watch,
+    trigger,
     formState: { errors, isSubmitting },
   } = useForm<EventFormValues>({
     resolver: zodResolver(eventFormSchema),
     mode: 'onBlur',
     defaultValues: sheet.formInitial as EventFormValues,
   });
+
+  // Whether the end time may precede the start time depends on the date
+  // fields (a multi-day event ends on its last day), which validate on their
+  // own blur -- re-check the end time when they change, so a stale "end must
+  // be after start" message disappears (or appears) right away instead of
+  // only on submit.
+  const multiDayEndDateVal = watch('multiDayEndDate');
+  const dateForEndCheck = watch('date');
+  const endTVal = watch('endT');
+  useEffect(() => {
+    if (endTVal) void trigger('endT');
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- only the date fields should re-trigger it
+  }, [multiDayEndDateVal, dateForEndCheck]);
 
   const type = watch('type');
   const responseMode = watch('responseMode');

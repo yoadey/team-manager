@@ -25,9 +25,11 @@ the overnight case at all.
 **The CHECK becomes**
 `start_time IS NULL OR end_time IS NULL OR end_time > start_time OR (end_date IS NOT NULL AND end_date > date)`.
 `end_date = date` counts as single-day, so a degenerate span cannot sneak an
-inverted time pair in. Added `NOT VALID` and validated separately, the same
-pattern as 00025, to keep the lock short (every existing row satisfies it,
-since it is strictly weaker than the old CHECK).
+inverted time pair in. Every existing row satisfies it (it is strictly weaker
+than the old CHECK). It is added `NOT VALID` and validated in the same
+migration, the same shape as 00025, which satisfies the migration-safety lint;
+since goose runs the migration in one transaction the lock is still held for
+the validation scan, which is acceptable for the size of `events`.
 
 **Handler validation.** `CreateEvent` knows `date` and `multiDayEndDate`, so it
 validates with them. A partial `UpdateEvent` can change any subset of
